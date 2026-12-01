@@ -80,6 +80,11 @@ namespace Nonatomic.ServiceKit.Editor
 				// Skip objects that are not assets (scene objects will be handled separately)
 				if (!EditorUtility.IsPersistent(obj)) continue;
 
+				// Never modify package assets: they are read-only when installed from a registry or git,
+				// and belong to someone else when embedded.
+				var assetPath = AssetDatabase.GetAssetPath(obj);
+				if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.Ordinal)) continue;
+
 				var serializedObject = new SerializedObject(obj);
 				if (ProcessObjectForAutoAssignment(serializedObject, defaultLocator))
 				{
