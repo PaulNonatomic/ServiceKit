@@ -29,15 +29,15 @@ namespace Nonatomic.ServiceKit
 		}
 
 		/// <summary>
-		/// Register a service with a factory function
+		/// Register and ready a service created by a factory function.
 		/// </summary>
 		public static void RegisterServiceFactory<T>(this IServiceLocator serviceKitLocator, Func<T> factory) where T : class
 		{
-			serviceKitLocator.RegisterService(factory());
+			serviceKitLocator.RegisterAndReadyService(factory());
 		}
 
 		/// <summary>
-		/// Register a service asynchronously
+		/// Await a service, then register and ready it.
 		/// </summary>
 #if SERVICEKIT_UNITASK
 		public static async UniTask RegisterServiceAsync<T>(this IServiceLocator serviceKitLocator, Task<T> serviceTask) where T : class
@@ -46,11 +46,11 @@ namespace Nonatomic.ServiceKit
 #endif
 		{
 			var service = await serviceTask;
-			serviceKitLocator.RegisterService(service);
+			serviceKitLocator.RegisterAndReadyService(service);
 		}
 
 		/// <summary>
-		/// Check if a service is registered
+		/// Check if a service is registered and ready. A registered service that is not ready yet returns false.
 		/// </summary>
 		public static bool HasService<T>(this IServiceLocator serviceKitLocator) where T : class
 		{
