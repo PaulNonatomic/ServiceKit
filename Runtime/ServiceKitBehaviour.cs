@@ -29,6 +29,7 @@ namespace Nonatomic.ServiceKit
 		private Type[] _cachedServiceTypes;
 		private bool _isCircularDependencyExempt;
 		private int _registrationGuard;
+		private bool _registrationRejected;
 
 		/// <summary>
 		/// Returns the active service locator. Uses the override if set, otherwise falls back to the serialized field.
@@ -113,6 +114,10 @@ namespace Nonatomic.ServiceKit
 
 			RegisterServiceWithLocator();
 
+			// Another live instance already provides this service (an error has been logged). Don't
+			// inject or initialise a duplicate that the locator will never hand out.
+			if (_registrationRejected) return;
+
 			await PerformServiceInitializationSequence();
 		}
 
@@ -154,13 +159,45 @@ namespace Nonatomic.ServiceKit
 				// been invoked via the injection builder's error handler. Stop here so the
 				// failure does not surface as an unhandled async-void exception and the
 				// service is not marked ready with unsatisfied dependencies.
+				//
+				// Also withdraw the registration: this service will never become ready, and leaving it
+				// registered would make every dependent wait out its full timeout and then report its
+				// own timeout, hiding this root cause. Unregistering faults their waits at once.
+				WithdrawAfterFailedInitialization();
 				return;
 			}
 
-			await InitializeServiceAsync();
+			try
+			{
+				await InitializeServiceAsync();
 
-			InitializeService();
+				// The object (or its scene) may have been destroyed while the async initialisation ran.
+				if (IsObjectDestroyed()) return;
+
+				InitializeService();
+			}
+			catch (OperationCanceledException) when (IsObjectDestroyed() || CachedDestroyToken.IsCancellationRequested)
+			{
+				// Initialisation was cancelled because this object is being destroyed: expected teardown.
+				return;
+			}
+			catch (Exception exception)
+			{
+				Debug.LogException(exception, this);
+				WithdrawAfterFailedInitialization();
+				return;
+			}
+
+			if (IsObjectDestroyed()) return;
+
 			MarkServiceAsReady();
+		}
+
+		private void WithdrawAfterFailedInitialization()
+		{
+			if (IsObjectDestroyed()) return;
+
+			UnregisterServiceFromLocator();
 		}
 
 		protected virtual void OnDestroy()
@@ -195,16 +232,41 @@ namespace Nonatomic.ServiceKit
 
 		private void RegisterInstanceWithLocator()
 		{
-			foreach (var serviceType in ServiceTypes)
+			_registrationRejected = false;
+			var locator = Locator;
+			var registeredCount = 0;
+
+			try
 			{
-				if (_isCircularDependencyExempt)
+				foreach (var serviceType in ServiceTypes)
 				{
-					Locator.RegisterServiceWithCircularExemption(serviceType, this);
+					if (_isCircularDependencyExempt)
+					{
+						locator.RegisterServiceWithCircularExemption(serviceType, this);
+					}
+					else
+					{
+						locator.RegisterService(serviceType, this);
+					}
+
+					registeredCount++;
 				}
-				else
+			}
+			catch (ServiceAlreadyRegisteredException exception)
+			{
+				// Another live instance provides one of this service's types. Roll back the types this
+				// instance did register, so it doesn't half-provide the service, and stay unregistered.
+				var serviceTypes = ServiceTypes;
+				for (var i = 0; i < registeredCount; i++)
 				{
-					Locator.RegisterService(serviceType, this);
+					RemoveTypeFromLocator(locator, serviceTypes[i]);
 				}
+
+				_registrationRejected = true;
+				Interlocked.Exchange(ref _registrationGuard, 0);
+
+				Debug.LogError($"[ServiceKit] {GetType().Name} on '{name}' was not registered. {exception.Message}", this);
+				return;
 			}
 
 			MarkAsRegistered();
@@ -233,9 +295,20 @@ namespace Nonatomic.ServiceKit
 
 		private void NotifyLocatorServiceIsReady()
 		{
+			var locator = Locator;
+			var instanceRegistry = locator as IServiceInstanceRegistry;
+
 			foreach (var serviceType in ServiceTypes)
 			{
-				Locator.ReadyService(serviceType);
+				if (instanceRegistry != null)
+				{
+					// Only ready the registration this instance owns.
+					instanceRegistry.ReadyServiceInstance(serviceType, this);
+				}
+				else
+				{
+					locator.ReadyService(serviceType);
+				}
 			}
 
 			MarkAsReady();
@@ -256,6 +329,10 @@ namespace Nonatomic.ServiceKit
 		protected virtual void UnregisterServiceFromLocator()
 		{
 			if (IsServiceLocatorMissing()) return;
+
+			// A rejected duplicate never held a registration; removing by type here could remove the
+			// live provider on a locator without instance checks.
+			if (_registrationRejected) return;
 
 			ResetServiceRegistrationState();
 			RemoveFromServiceLocator();
@@ -284,9 +361,24 @@ namespace Nonatomic.ServiceKit
 
 		private void RemoveFromServiceLocator()
 		{
+			var locator = Locator;
 			foreach (var serviceType in ServiceTypes)
 			{
-				Locator.UnregisterService(serviceType);
+				RemoveTypeFromLocator(locator, serviceType);
+			}
+		}
+
+		private void RemoveTypeFromLocator(IServiceLocator locator, Type serviceType)
+		{
+			if (locator is IServiceInstanceRegistry instanceRegistry)
+			{
+				// Only remove the registration this instance owns, so destroying an old provider (for
+				// example during a scene reload) can't remove the newer provider that replaced it.
+				instanceRegistry.UnregisterServiceInstance(serviceType, this);
+			}
+			else
+			{
+				locator.UnregisterService(serviceType);
 			}
 		}
 

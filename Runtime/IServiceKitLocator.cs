@@ -119,6 +119,25 @@ namespace Nonatomic.ServiceKit
 	}
 
 	/// <summary>
+	/// Instance-aware registration: ready, unregister or query a service type only on behalf of the exact
+	/// instance that registered it. Lets a provider tear itself down without removing a newer provider of
+	/// the same type (for example when a scene is reloaded). Optional facet: <see cref="ServiceKitLocator"/>
+	/// implements it, and <see cref="ServiceKitBehaviour"/> uses it when the locator provides it, falling
+	/// back to the type-only calls otherwise.
+	/// </summary>
+	public interface IServiceInstanceRegistry
+	{
+		/// <summary>True if <paramref name="instance"/> holds the registration for <paramref name="serviceType"/>, ready or not.</summary>
+		bool IsRegisteredInstance(Type serviceType, object instance);
+
+		/// <summary>Readies <paramref name="serviceType"/> if <paramref name="instance"/> holds its registration. Returns false and changes nothing otherwise.</summary>
+		bool ReadyServiceInstance(Type serviceType, object instance);
+
+		/// <summary>Unregisters <paramref name="serviceType"/> if <paramref name="instance"/> holds its registration. Returns true if it was removed.</summary>
+		bool UnregisterServiceInstance(Type serviceType, object instance);
+	}
+
+	/// <summary>
 	/// The full ServiceKit locator surface, composed from the core locator plus the tag, scene and
 	/// diagnostics facets. Existing code keeps depending on this unchanged; new code (and alternative
 	/// locator implementations) can instead depend on only the facet(s) they need.
