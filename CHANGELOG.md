@@ -1,3 +1,24 @@
+## [3.2.0] - 2026-12-01
+
+### Fixed
+- **Editor crash on first import.** `ServiceKitLocatorAutoAssigner` opened every imported scene from inside the import callback, including scenes in packages, which crashed the editor when a project was first imported. Scenes are no longer processed during import (open scenes are already handled by `ServiceKitAutoProcessor`, and the Tools menu item covers the rest). Imported prefabs are processed after the import finishes, and only those under `Assets/`.
+- **The auto-assigner could close a scene you had open.** Re-importing a scene that was open additively made the assigner close it, discarding unsaved changes. The manual menu pass now edits open scenes in place without saving them, and only closes scenes it opened itself.
+- **Package assets are never modified** by auto-assignment (the menu pass, the import pass and `ServiceKitAutoProcessor`).
+- **Destroying an old provider could remove its replacement.** `ServiceKitBehaviour` unregistered and readied by type alone, so an old instance torn down after a new one registered (a scene reload, or a duplicate object) removed or readied the new instance's registration. It now acts only on its own registration through the new `IServiceInstanceRegistry` facet.
+- **A failed `ServiceKitBehaviour` no longer leaves its dependents waiting out their timeout.** If injection fails or `InitializeServiceAsync`/`InitializeService` throws, the service withdraws its registration, so dependents fail at once with `ServiceUnregistered` instead of reporting their own timeout 30 seconds later. Exceptions from initialisation are logged with the object as context instead of escaping `async void Awake`.
+- `InitializeService()` no longer runs on an object destroyed while `InitializeServiceAsync()` was awaiting.
+- `GetServicesInScene` and `GetDontDestroyOnLoadServices` returned empty lists in player builds (they read editor-only debug data). They now use runtime scene data.
+- `RegisterServiceFactory` and `RegisterServiceAsync` registered the service but never readied it, so every consumer timed out. They now register and ready it.
+- An injection's pooled timeout registration was disposed twice; an error handler that started another injection could be handed the same registration and lose its timeout.
+- Destroying the timeout manager in a player build (for example by destroying all DontDestroyOnLoad objects) disabled injection timeouts for the rest of the session. Only quitting now shuts the manager down; otherwise the next injection creates a new one.
+
+### Changed
+- **Registering a type that a different live instance already holds now throws `ServiceAlreadyRegisteredException`** (an `InvalidOperationException`). Previously a ready holder silently won, after which `RegisterAndReadyService` threw a misleading "must be registered first", and a not-ready holder was silently overwritten. Re-registering the same instance is still a no-op, and a destroyed holder is replaced. A duplicate `ServiceKitBehaviour` logs the error, stays unregistered and skips injection and initialisation.
+- `ReadyService` on a service that is already ready is a no-op instead of throwing.
+
+### Added
+- `IServiceInstanceRegistry` facet (`IsRegisteredInstance`, `ReadyServiceInstance`, `UnregisterServiceInstance`), implemented by `ServiceKitLocator`. It is separate from `IServiceKitLocator`, so custom locators are unaffected.
+
 ## [3.1.0] - 2026-06-21
 
 ### Added

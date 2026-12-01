@@ -168,7 +168,10 @@ namespace Nonatomic.ServiceKit
 					}
 				}
 
-				using (timeoutReg)
+				// timeoutReg is disposed once, in the finally block below. Disposing it here as well returned
+				// it to the shared pool before the catch blocks ran the error handler; a handler that started
+				// another injection could then be handed the same registration, and the second Dispose would
+				// remove that injection's timeout.
 				using (var linked = CancellationTokenSource.CreateLinkedTokenSource(
 					_cancellationToken,
 					resolutionCts.Token,

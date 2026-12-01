@@ -33,7 +33,7 @@ namespace Nonatomic.ServiceKit
 	/// registry and dependency graph.
 	/// </summary>
 	[CreateAssetMenu(fileName = "ServiceKit", menuName = "ServiceKit/ServiceKitLocator")]
-	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator
+	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry
 	{
 		private readonly Dictionary<Type, ServiceInfo> _readyServices = new Dictionary<Type, ServiceInfo>();
 		private readonly Dictionary<Type, RegisteredServiceInfo> _registeredServices = new Dictionary<Type, RegisteredServiceInfo>();
@@ -124,28 +124,43 @@ namespace Nonatomic.ServiceKit
 
 			lock (_lock)
 			{
+				// A type has one provider at a time. Resolve any existing holder before touching state.
+				if (TryGetHolder(serviceType, out var existingService, out var existingIsReady))
+				{
+					if (ReferenceEquals(existingService, service))
+					{
+						// Same instance again (e.g. a pooled object or a repeated call): idempotent.
+						if (existingIsReady)
+						{
+							return;
+						}
+
+						// Registered but not ready yet: refresh the registration (tags, registeredBy) below.
+					}
+					else if (existingService is UnityEngine.Object existingObject && existingObject == null)
+					{
+						// The previous holder was destroyed without unregistering. It can never be used
+						// again, so the new instance replaces it.
+						_readyServices.Remove(serviceType);
+						_registeredServices.Remove(serviceType);
+						_dependencyGraph.InvalidateTarget(serviceType);
+#if UNITY_EDITOR
+						if (ServiceKitSettings.Instance.DebugLogging)
+						{
+							Debug.Log($"[ServiceKit] Replaced destroyed holder of {serviceType.Name} with a new instance");
+						}
+#endif
+					}
+					else
+					{
+						// Previously a ready holder silently won (and the new instance's ReadyService then
+						// threw), and a not-ready holder was silently overwritten. Both hid real bugs, such
+						// as a scene loaded twice or a service never unregistered.
+						throw new ServiceAlreadyRegisteredException(serviceType, existingService, service, existingIsReady);
+					}
+				}
+
 				var serviceInfo = CreateServiceInfo(service, serviceType, registeredBy, tags);
-
-				if (_readyServices.ContainsKey(serviceType))
-				{
-#if UNITY_EDITOR
-					if (ServiceKitSettings.Instance.DebugLogging)
-					{
-						Debug.LogWarning($"[ServiceKit] Service {serviceType.Name} is already ready. Use UnregisterService first.");
-					}
-#endif
-					return;
-				}
-
-				if (_registeredServices.ContainsKey(serviceType))
-				{
-#if UNITY_EDITOR
-					if (ServiceKitSettings.Instance.DebugLogging)
-					{
-						Debug.LogWarning($"[ServiceKit] Service {serviceType.Name} is already registered. Updating registration.");
-					}
-#endif
-				}
 
 				// Track circular dependency exemption
 				if (exemptFromCircularDependencyCheck)
@@ -210,24 +225,56 @@ namespace Nonatomic.ServiceKit
 
 		public void ReadyService(Type serviceType)
 		{
+			ReadyServiceCore(serviceType, null, throwIfNotRegistered: true);
+		}
+
+		/// <summary>
+		/// Marks <paramref name="serviceType"/> ready only if <paramref name="instance"/> is the instance
+		/// registered for it. Returns false, without changing anything, if another instance (or nothing)
+		/// holds the registration.
+		/// </summary>
+		public bool ReadyServiceInstance(Type serviceType, object instance)
+		{
+			if (instance == null) throw new ArgumentNullException(nameof(instance));
+			return ReadyServiceCore(serviceType, instance, throwIfNotRegistered: false);
+		}
+
+		private bool ReadyServiceCore(Type serviceType, object requiredInstance, bool throwIfNotRegistered)
+		{
+			if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+
 			RegisteredServiceInfo registeredInfo;
 
 			lock (_lock)
 			{
-				if (!_registeredServices.TryGetValue(serviceType, out registeredInfo))
+				if (_readyServices.TryGetValue(serviceType, out var readyInfo))
 				{
-					throw new InvalidOperationException($"Cannot ready service {serviceType.Name} - it must be registered first");
-				}
-
-				if (_readyServices.ContainsKey(serviceType))
-				{
+					if (requiredInstance != null && !ReferenceEquals(readyInfo.Service, requiredInstance))
+					{
+						return false;
+					}
 #if UNITY_EDITOR
 					if (ServiceKitSettings.Instance.DebugLogging)
 					{
 						Debug.LogWarning($"Service {serviceType.Name} is already ready");
 					}
 #endif
-					return;
+					return true;
+				}
+
+				if (!_registeredServices.TryGetValue(serviceType, out registeredInfo))
+				{
+					if (throwIfNotRegistered)
+					{
+						throw new InvalidOperationException($"Cannot ready service {serviceType.Name} - it must be registered first");
+					}
+
+					return false;
+				}
+
+				if (requiredInstance != null && !ReferenceEquals(registeredInfo.ServiceInfo.Service, requiredInstance))
+				{
+					return false;
 				}
 
 				_registeredServices.Remove(serviceType);
@@ -243,6 +290,43 @@ namespace Nonatomic.ServiceKit
 			}
 
 			CompleteAwaiters(serviceType, registeredInfo.ServiceInfo.Service);
+			return true;
+		}
+
+		/// <summary>
+		/// True if <paramref name="instance"/> is the instance registered (ready or not) for
+		/// <paramref name="serviceType"/>.
+		/// </summary>
+		public bool IsRegisteredInstance(Type serviceType, object instance)
+		{
+			if (serviceType == null || instance == null) return false;
+
+			lock (_lock)
+			{
+				return TryGetHolder(serviceType, out var holder, out _) && ReferenceEquals(holder, instance);
+			}
+		}
+
+		// Caller must hold _lock.
+		private bool TryGetHolder(Type serviceType, out object holder, out bool isReady)
+		{
+			if (_readyServices.TryGetValue(serviceType, out var readyInfo))
+			{
+				holder = readyInfo.Service;
+				isReady = true;
+				return true;
+			}
+
+			if (_registeredServices.TryGetValue(serviceType, out var registeredInfo))
+			{
+				holder = registeredInfo.ServiceInfo.Service;
+				isReady = false;
+				return true;
+			}
+
+			holder = null;
+			isReady = false;
+			return false;
 		}
 
 		public void RegisterAndReadyService<T>(T service, [CallerMemberName] string registeredBy = null) where T : class
@@ -552,15 +636,40 @@ namespace Nonatomic.ServiceKit
 
 		public void UnregisterService(Type serviceType)
 		{
+			UnregisterServiceCore(serviceType, null);
+		}
+
+		/// <summary>
+		/// Unregisters <paramref name="serviceType"/> only if <paramref name="instance"/> is the instance
+		/// registered for it, so tearing down an old provider cannot remove a newer one that replaced it.
+		/// Returns true if the registration was removed.
+		/// </summary>
+		public bool UnregisterServiceInstance(Type serviceType, object instance)
+		{
+			if (instance == null) throw new ArgumentNullException(nameof(instance));
+			return UnregisterServiceCore(serviceType, instance);
+		}
+
+		private bool UnregisterServiceCore(Type serviceType, object requiredInstance)
+		{
+			if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+
 #if SERVICEKIT_UNITASK
 			UniTaskCompletionSource<object> awaiterToCancel = null;
 #else
 			TaskCompletionSource<object> awaiterToCancel = null;
 #endif
+			bool removed;
 
 			lock (_lock)
 			{
-				var removed = _readyServices.Remove(serviceType) || _registeredServices.Remove(serviceType);
+				if (requiredInstance != null
+					&& !(TryGetHolder(serviceType, out var holder, out _) && ReferenceEquals(holder, requiredInstance)))
+				{
+					return false;
+				}
+
+				removed = _readyServices.Remove(serviceType) || _registeredServices.Remove(serviceType);
 
 				_dependencyGraph.RemoveCircularDependencyExemption(serviceType);
 				_dependencyGraph.InvalidateTarget(serviceType);
@@ -582,6 +691,7 @@ namespace Nonatomic.ServiceKit
 			// Fault outside the lock so awaiter continuations never run while _lock is held.
 			// A typed exception lets injection distinguish "service unregistered" from a timeout.
 			awaiterToCancel?.TrySetException(new ServiceUnregisteredException(serviceType));
+			return removed;
 		}
 
 		public string GetServiceStatus<T>() where T : class
@@ -645,66 +755,58 @@ namespace Nonatomic.ServiceKit
 			}
 		}
 
+		/// <summary>
+		/// Services whose MonoBehaviour belongs to a loaded scene named <paramref name="sceneName"/>.
+		/// Uses runtime scene data, so it works in player builds as well as the editor.
+		/// </summary>
 		public IReadOnlyList<ServiceInfo> GetServicesInScene(string sceneName)
 		{
-			lock (_lock)
+			var sceneHandles = new HashSet<int>();
+			for (var i = 0; i < SceneManager.sceneCount; i++)
 			{
-				var services = ServiceKitObjectPool.RentServiceInfoList();
-				try
+				var scene = SceneManager.GetSceneAt(i);
+				if (scene.name == sceneName)
 				{
-#if UNITY_EDITOR
-					foreach (var kvp in _readyServices)
-					{
-						if (kvp.Value.DebugData.SceneName == sceneName)
-						{
-							services.Add(kvp.Value);
-						}
-					}
-					
-					foreach (var kvp in _registeredServices)
-					{
-						if (kvp.Value.ServiceInfo.DebugData.SceneName == sceneName)
-						{
-							services.Add(kvp.Value.ServiceInfo);
-						}
-					}
-#endif
-					var result = new List<ServiceInfo>(services);
-					return result;
-				}
-				finally
-				{
-					ServiceKitObjectPool.ReturnServiceInfoList(services);
+					sceneHandles.Add(scene.handle);
 				}
 			}
+
+			return CollectServices(info => info.SceneHandle != -1 && sceneHandles.Contains(info.SceneHandle));
 		}
 
+		/// <summary>
+		/// Services whose MonoBehaviour was in the DontDestroyOnLoad scene when it registered.
+		/// Uses runtime data, so it works in player builds as well as the editor.
+		/// </summary>
 		public IReadOnlyList<ServiceInfo> GetDontDestroyOnLoadServices()
+		{
+			return CollectServices(info => info.IsDontDestroyOnLoad);
+		}
+
+		private IReadOnlyList<ServiceInfo> CollectServices(Func<ServiceInfo, bool> predicate)
 		{
 			lock (_lock)
 			{
 				var services = ServiceKitObjectPool.RentServiceInfoList();
 				try
 				{
-#if UNITY_EDITOR
 					foreach (var kvp in _readyServices)
 					{
-						if (kvp.Value.DebugData.IsDontDestroyOnLoad)
+						if (predicate(kvp.Value))
 						{
 							services.Add(kvp.Value);
 						}
 					}
-					
+
 					foreach (var kvp in _registeredServices)
 					{
-						if (kvp.Value.ServiceInfo.DebugData.IsDontDestroyOnLoad)
+						if (predicate(kvp.Value.ServiceInfo))
 						{
 							services.Add(kvp.Value.ServiceInfo);
 						}
 					}
-#endif
-					var result = new List<ServiceInfo>(services);
-					return result;
+
+					return new List<ServiceInfo>(services);
 				}
 				finally
 				{

@@ -845,7 +845,7 @@ serviceKit.WithService<IAudioService>(audio => audio.Play(clip));
 // ...or return a value, with a fallback when the service is absent
 var volume = serviceKit.WithService<IAudioService, float>(audio => audio.Volume, 1f);
 
-// Register from a factory, or from an async source (Task<T> / UniTask<T>)
+// Register and ready a service from a factory, or from an async source (Task<T> / UniTask<T>)
 serviceKit.RegisterServiceFactory<IPlayerService>(() => new PlayerService());
 await serviceKit.RegisterServiceAsync(LoadPlayerServiceAsync());
 ```
@@ -861,7 +861,9 @@ await serviceKit.RegisterServiceAsync(LoadPlayerServiceAsync());
 | `IServiceSceneManager` | Scene-scoped enumeration and cleanup |
 | `IServiceDiagnostics` | Inspection, status, circular-dependency state |
 
-`IServiceKitLocator` inherits all four, so existing code is unaffected. To point a `ServiceKitBehaviour` at your own locator, override `ResolveLocator()`:
+`IServiceKitLocator` inherits all four, so existing code is unaffected.
+
+`ServiceKitLocator` also implements `IServiceInstanceRegistry` (`IsRegisteredInstance`, `ReadyServiceInstance`, `UnregisterServiceInstance`), which act only on behalf of the exact instance that registered a type. `ServiceKitBehaviour` uses it when the locator provides it, so destroying an old provider can never remove the newer provider that replaced it. A custom locator doesn't have to implement it; `ServiceKitBehaviour` falls back to the type-only calls. To point a `ServiceKitBehaviour` at your own locator, override `ResolveLocator()`:
 
 ```csharp
 protected override IServiceKitLocator ResolveLocator() => MyCustomLocator.Instance;
@@ -907,7 +909,9 @@ This is gated behind the `SERVICEKIT_ADDRESSABLES` define (set automatically whe
 
 * **Register early** in the application lifecycle. `ServiceKitBehaviour` automates this in `Awake`.
 * **Initialize wisely**. Place dependency-related logic in `InitializeService` or `InitializeServiceAsync` when using `ServiceKitBehaviour`.
-* **Global services** should be registered in persistent scenes or DontDestroyOnLoad objects.
+* **Global services** should be registered in persistent scenes or DontDestroyOnLoad objects. Call `DontDestroyOnLoad` before `base.Awake()`, because a service's scene is recorded when it registers.
+* **One provider per type.** Registering a type that a different live instance already holds throws `ServiceAlreadyRegisteredException` (a `ServiceKitBehaviour` logs the error and stays unregistered instead). Unregister the old provider first, for example by fully unloading a scene before loading another copy of it. Registering the same instance again is a no-op, and a destroyed holder is replaced automatically.
+* **Unregister plain C# services yourself.** Scene cleanup only removes `MonoBehaviour` services; whoever registers a plain C# service for a scene should unregister it when that scene goes away.
 
 ### Dependency Management
 

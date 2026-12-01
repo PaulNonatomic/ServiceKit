@@ -52,6 +52,29 @@ namespace Nonatomic.ServiceKit
 	}
 
 	/// <summary>
+	/// Thrown when a service type is registered while a different, live instance already holds it.
+	/// A type has one provider at a time: unregister the existing instance first (for example, fully
+	/// unload the scene that provides it before loading another copy). Re-registering the same instance
+	/// is allowed, and a destroyed holder is replaced automatically.
+	/// </summary>
+	public class ServiceAlreadyRegisteredException : InvalidOperationException
+	{
+		public ServiceAlreadyRegisteredException(Type serviceType, object existingService, object newService, bool existingIsReady)
+			: base($"Cannot register '{newService?.GetType().Name ?? "null"}' as '{serviceType?.Name ?? "unknown"}': " +
+				$"'{existingService?.GetType().Name ?? "null"}' is already registered for it ({(existingIsReady ? "ready" : "not ready yet")}). " +
+				"A service type has one provider at a time; unregister the existing one first.")
+		{
+			ServiceType = serviceType;
+			ExistingService = existingService;
+			NewService = newService;
+		}
+
+		public Type ServiceType { get; }
+		public object ExistingService { get; }
+		public object NewService { get; }
+	}
+
+	/// <summary>
 	/// Thrown when injection is cancelled or times out. Subclasses <see cref="TimeoutException"/>
 	/// for backwards compatibility (existing <c>catch (TimeoutException)</c> still works) while
 	/// carrying a <see cref="Kind"/> so handlers can route severity correctly.
