@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using UnityEngine;
 using UnityEngine.SceneManagement;
 
 #if SERVICEKIT_UNITASK
@@ -135,6 +136,32 @@ namespace Nonatomic.ServiceKit
 
 		/// <summary>Unregisters <paramref name="serviceType"/> if <paramref name="instance"/> holds its registration. Returns true if it was removed.</summary>
 		bool UnregisterServiceInstance(Type serviceType, object instance);
+	}
+
+	/// <summary>
+	/// Owned registrations: ties an instance's registration of a type to an owner, a scene or a MonoBehaviour.
+	/// When the owner goes (the scene unloads, or the MonoBehaviour is destroyed) the registration is removed,
+	/// its waiters fail with <see cref="ServiceUnregisteredException"/>, and the service is disposed if it is
+	/// <see cref="IDisposable"/> and provides no other type. Use it for plain C# services that belong to one
+	/// scene, such as a minigame's; a plain C# service without an owner stays registered until it is
+	/// unregistered. Optional facet: <see cref="ServiceKitLocator"/> implements it, and the fluent
+	/// <c>OwnedBy</c> calls use it. Call from the main thread.
+	/// </summary>
+	public interface IServiceOwnerRegistry
+	{
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>, replacing any previous owner. Returns false and changes nothing if
+		/// <paramref name="instance"/> does not hold that registration.
+		/// </summary>
+		bool SetServiceOwner(Type serviceType, object instance, Scene owner);
+
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>, replacing any previous owner. Returns false and changes nothing if
+		/// <paramref name="instance"/> does not hold that registration.
+		/// </summary>
+		bool SetServiceOwner(Type serviceType, object instance, MonoBehaviour owner);
 	}
 
 	/// <summary>

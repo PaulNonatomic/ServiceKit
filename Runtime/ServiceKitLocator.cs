@@ -33,10 +33,15 @@ namespace Nonatomic.ServiceKit
 	/// registry and dependency graph.
 	/// </summary>
 	[CreateAssetMenu(fileName = "ServiceKit", menuName = "ServiceKit/ServiceKitLocator")]
-	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry
+	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry, IServiceOwnerRegistry
 	{
+		private const string DontDestroyOnLoadSceneName = "DontDestroyOnLoad";
+
 		private readonly Dictionary<Type, ServiceInfo> _readyServices = new Dictionary<Type, ServiceInfo>();
 		private readonly Dictionary<Type, RegisteredServiceInfo> _registeredServices = new Dictionary<Type, RegisteredServiceInfo>();
+
+		// Owner MonoBehaviours this locator listens to, so the services they own go when they are destroyed.
+		private readonly Dictionary<MonoBehaviour, CancellationTokenRegistration> _ownerSubscriptions = new Dictionary<MonoBehaviour, CancellationTokenRegistration>();
 
 #if SERVICEKIT_UNITASK
 		private readonly Dictionary<Type, UniTaskCompletionSource<object>> _serviceAwaiters = new Dictionary<Type, UniTaskCompletionSource<object>>();
@@ -327,6 +332,134 @@ namespace Nonatomic.ServiceKit
 			holder = null;
 			isReady = false;
 			return false;
+		}
+
+		// Caller must hold _lock.
+		private bool TryGetServiceInfo(Type serviceType, out ServiceInfo serviceInfo)
+		{
+			if (_readyServices.TryGetValue(serviceType, out serviceInfo))
+			{
+				return true;
+			}
+
+			if (_registeredServices.TryGetValue(serviceType, out var registeredInfo))
+			{
+				serviceInfo = registeredInfo.ServiceInfo;
+				return true;
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>. When the scene unloads, the registration is removed and the service is
+		/// disposed if it is <see cref="IDisposable"/> and provides no other type. Returns false and changes
+		/// nothing if <paramref name="instance"/> does not hold the registration. Main thread only.
+		/// </summary>
+		public bool SetServiceOwner(Type serviceType, object instance, Scene owner)
+		{
+			if (!owner.IsValid())
+			{
+				throw new ArgumentException("The owner scene is not valid: it is not loaded, or has already unloaded.", nameof(owner));
+			}
+
+			return TryAssignOwner(serviceType, instance, owner, null);
+		}
+
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>. When the owner is destroyed, the registration is removed and the service
+		/// is disposed if it is <see cref="IDisposable"/> and provides no other type. Returns false and changes
+		/// nothing if <paramref name="instance"/> does not hold the registration. Main thread only.
+		/// This happens as the owner is destroyed if it has run Awake. Unity raises no destroy signal for a
+		/// MonoBehaviour whose Awake never ran (never active, or in edit mode), so then it happens at the next
+		/// scene unload or <see cref="CleanupDestroyedServices"/>.
+		/// </summary>
+		public bool SetServiceOwner(Type serviceType, object instance, MonoBehaviour owner)
+		{
+			if (owner == null)
+			{
+				throw new ArgumentNullException(nameof(owner), "The owner is null or has been destroyed.");
+			}
+
+			if (!TryAssignOwner(serviceType, instance, null, owner)) return false;
+
+			ListenForOwnerDestruction(owner);
+			return true;
+		}
+
+		private bool TryAssignOwner(Type serviceType, object instance, Scene? ownerScene, MonoBehaviour ownerBehaviour)
+		{
+			if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+			if (instance == null) throw new ArgumentNullException(nameof(instance));
+
+			lock (_lock)
+			{
+				if (!TryGetServiceInfo(serviceType, out var serviceInfo) || !ReferenceEquals(serviceInfo.Service, instance))
+				{
+					return false;
+				}
+
+				serviceInfo.OwnerScene = ownerScene;
+				serviceInfo.OwnerBehaviour = ownerBehaviour;
+				RefreshSceneData(serviceInfo);
+				return true;
+			}
+		}
+
+		private void ListenForOwnerDestruction(MonoBehaviour owner)
+		{
+			lock (_lock)
+			{
+				if (_ownerSubscriptions.ContainsKey(owner)) return;
+			}
+
+			// Registered outside the lock, because the callback takes it when the owner is destroyed.
+			var subscription = owner.destroyCancellationToken.Register(() => RemoveServicesOwnedBy(owner));
+
+			lock (_lock)
+			{
+				_ownerSubscriptions[owner] = subscription;
+			}
+		}
+
+		private void RemoveServicesOwnedBy(MonoBehaviour owner)
+		{
+			lock (_lock)
+			{
+				_ownerSubscriptions.Remove(owner);
+			}
+
+			RemoveServices(serviceInfo => ReferenceEquals(serviceInfo.OwnerBehaviour, owner));
+		}
+
+		// An owner whose Awake never ran raises no destroy signal, so its subscription is dropped here instead.
+		private void ForgetDestroyedOwners()
+		{
+			var destroyedOwners = new List<MonoBehaviour>();
+			var subscriptionsToDispose = new List<CancellationTokenRegistration>();
+
+			lock (_lock)
+			{
+				foreach (var kvp in _ownerSubscriptions)
+				{
+					if (kvp.Key != null) continue;
+
+					destroyedOwners.Add(kvp.Key);
+					subscriptionsToDispose.Add(kvp.Value);
+				}
+
+				foreach (var owner in destroyedOwners)
+				{
+					_ownerSubscriptions.Remove(owner);
+				}
+			}
+
+			foreach (var subscription in subscriptionsToDispose)
+			{
+				subscription.Dispose();
+			}
 		}
 
 		public void RegisterAndReadyService<T>(T service, [CallerMemberName] string registeredBy = null) where T : class
@@ -756,8 +889,9 @@ namespace Nonatomic.ServiceKit
 		}
 
 		/// <summary>
-		/// Services whose MonoBehaviour belongs to a loaded scene named <paramref name="sceneName"/>.
-		/// Uses runtime scene data, so it works in player builds as well as the editor.
+		/// Services that belong to a loaded scene named <paramref name="sceneName"/>: MonoBehaviour services
+		/// whose GameObject is in it now, and services owned by it (or by a MonoBehaviour in it). Uses runtime
+		/// scene data, so it works in player builds as well as the editor. Main thread only.
 		/// </summary>
 		public IReadOnlyList<ServiceInfo> GetServicesInScene(string sceneName)
 		{
@@ -771,16 +905,25 @@ namespace Nonatomic.ServiceKit
 				}
 			}
 
-			return CollectServices(info => info.SceneHandle != -1 && sceneHandles.Contains(info.SceneHandle));
+			return CollectServices(info =>
+			{
+				RefreshSceneData(info);
+				return info.SceneHandle != -1 && sceneHandles.Contains(info.SceneHandle);
+			});
 		}
 
 		/// <summary>
-		/// Services whose MonoBehaviour was in the DontDestroyOnLoad scene when it registered.
-		/// Uses runtime data, so it works in player builds as well as the editor.
+		/// Services whose GameObject (or owner) is in the DontDestroyOnLoad scene now, including services that
+		/// moved there after registering. Uses runtime data, so it works in player builds as well as the
+		/// editor. Main thread only.
 		/// </summary>
 		public IReadOnlyList<ServiceInfo> GetDontDestroyOnLoadServices()
 		{
-			return CollectServices(info => info.IsDontDestroyOnLoad);
+			return CollectServices(info =>
+			{
+				RefreshSceneData(info);
+				return info.IsDontDestroyOnLoad;
+			});
 		}
 
 		private IReadOnlyList<ServiceInfo> CollectServices(Func<ServiceInfo, bool> predicate)
@@ -815,123 +958,214 @@ namespace Nonatomic.ServiceKit
 			}
 		}
 
+		/// <summary>
+		/// Removes the services that belong to <paramref name="scene"/>: MonoBehaviour services whose GameObject
+		/// is in it now, services owned by it (disposed if they are <see cref="IDisposable"/>), and any service
+		/// whose object or owner has been destroyed. Plain C# services without an owner and DontDestroyOnLoad
+		/// services stay. Main thread only.
+		/// </summary>
 		public void UnregisterServicesFromScene(Scene scene)
 		{
-#if SERVICEKIT_UNITASK
-			var awaitersToCancel = new List<(Type type, UniTaskCompletionSource<object> tcs)>();
-#else
-			var awaitersToCancel = new List<(Type type, TaskCompletionSource<object> tcs)>();
-#endif
+			RemoveServices(serviceInfo => ShouldRemoveOnSceneUnload(serviceInfo, scene));
+			ForgetDestroyedOwners();
 
 			lock (_lock)
 			{
-				var servicesToRemove = new List<Type>();
-
-				foreach (var kvp in _readyServices)
-				{
-					if (ShouldRemoveOnSceneUnload(kvp.Value, scene))
-					{
-						servicesToRemove.Add(kvp.Key);
-					}
-				}
-
-				foreach (var kvp in _registeredServices)
-				{
-					if (ShouldRemoveOnSceneUnload(kvp.Value.ServiceInfo, scene))
-					{
-						servicesToRemove.Add(kvp.Key);
-					}
-				}
-
-				foreach (var type in servicesToRemove)
-				{
-					_readyServices.Remove(type);
-					_registeredServices.Remove(type);
-					_dependencyGraph.InvalidateTarget(type);
-
-					if (_serviceAwaiters.TryGetValue(type, out var tcs))
-					{
-						_serviceAwaiters.Remove(type);
-						awaitersToCancel.Add((type, tcs));
-					}
-				}
-
 				_trackedScenes.Remove(scene);
 			}
-
-			// Fault outside the lock so awaiter continuations never run while _lock is held.
-			foreach (var (type, tcs) in awaitersToCancel)
-			{
-				tcs.TrySetException(new ServiceUnregisteredException(type));
-			}
 		}
 
+		// Main thread only: reads the live scene of the service's GameObject or of its owner.
 		private static bool ShouldRemoveOnSceneUnload(ServiceInfo serviceInfo, Scene scene)
 		{
-			if (!(serviceInfo.Service is MonoBehaviour))
-				return false;
+			// A destroyed service, or one whose owner was destroyed, can never be used again.
+			if (IsDestroyedUnityObject(serviceInfo.Service) || IsOwnerDestroyed(serviceInfo)) return true;
 
-			// Persistent services survive scene unloads.
-			if (serviceInfo.IsDontDestroyOnLoad)
-				return false;
+			// Decide from where the service is now, not where it registered: a ServiceKitBehaviour registers in
+			// Awake and may move itself to DontDestroyOnLoad (or another scene) afterwards, in InitializeService.
+			RefreshSceneData(serviceInfo);
+			if (serviceInfo.IsDontDestroyOnLoad) return false;
 
-			// Service belongs to the unloading scene...
-			if (serviceInfo.SceneHandle == scene.handle)
-				return true;
-
-			// ...or its backing MonoBehaviour has already been destroyed.
-			return serviceInfo.Service is MonoBehaviour mb && mb == null;
+			return serviceInfo.SceneHandle != -1 && serviceInfo.SceneHandle == scene.handle;
 		}
 
+		/// <summary>
+		/// Removes services whose object, or owner, has been destroyed. Owned services are disposed if they are
+		/// <see cref="IDisposable"/>.
+		/// </summary>
 		public void CleanupDestroyedServices()
 		{
+			RemoveServices(serviceInfo => IsDestroyedUnityObject(serviceInfo.Service) || IsOwnerDestroyed(serviceInfo));
+			ForgetDestroyedOwners();
+		}
+
+		/// <summary>
+		/// Removes every registration that matches <paramref name="shouldRemove"/> (run under the lock), fails its
+		/// waiters with <see cref="ServiceUnregisteredException"/>, and disposes the owned services it removed that
+		/// provide no other type. Used when scenes unload, owners are destroyed and destroyed services are
+		/// cleaned up.
+		/// </summary>
+		private void RemoveServices(Func<ServiceInfo, bool> shouldRemove)
+		{
 #if SERVICEKIT_UNITASK
-			var awaitersToCancel = new List<(Type type, UniTaskCompletionSource<object> tcs)>();
+			var awaitersToFault = new List<(Type type, UniTaskCompletionSource<object> tcs)>();
 #else
-			var awaitersToCancel = new List<(Type type, TaskCompletionSource<object> tcs)>();
+			var awaitersToFault = new List<(Type type, TaskCompletionSource<object> tcs)>();
 #endif
+			var servicesToDispose = new List<IDisposable>();
 
 			lock (_lock)
 			{
-				var servicesToRemove = new List<Type>();
+				var removedServices = new List<ServiceInfo>();
 
 				foreach (var kvp in _readyServices)
 				{
-					if (kvp.Value.Service is MonoBehaviour mb && mb == null)
+					if (shouldRemove(kvp.Value))
 					{
-						servicesToRemove.Add(kvp.Key);
+						removedServices.Add(kvp.Value);
 					}
 				}
 
 				foreach (var kvp in _registeredServices)
 				{
-					if (kvp.Value.ServiceInfo.Service is MonoBehaviour mb && mb == null)
+					if (shouldRemove(kvp.Value.ServiceInfo))
 					{
-						servicesToRemove.Add(kvp.Key);
+						removedServices.Add(kvp.Value.ServiceInfo);
 					}
 				}
 
-				foreach (var type in servicesToRemove)
+				foreach (var serviceInfo in removedServices)
 				{
-					_readyServices.Remove(type);
-					_registeredServices.Remove(type);
-					_dependencyGraph.InvalidateTarget(type);
+					var serviceType = serviceInfo.ServiceType;
+					_readyServices.Remove(serviceType);
+					_registeredServices.Remove(serviceType);
+					_dependencyGraph.InvalidateTarget(serviceType);
 
-					// Fault any pending awaiter so a consumer waiting on a now-destroyed service doesn't
-					// hang until timeout - matching UnregisterService / UnregisterServicesFromScene.
-					if (_serviceAwaiters.TryGetValue(type, out var tcs))
+					// Fault any pending awaiter so a consumer waiting on a removed service doesn't hang until
+					// its timeout.
+					if (_serviceAwaiters.TryGetValue(serviceType, out var tcs))
 					{
-						_serviceAwaiters.Remove(type);
-						awaitersToCancel.Add((type, tcs));
+						_serviceAwaiters.Remove(serviceType);
+						awaitersToFault.Add((serviceType, tcs));
 					}
 				}
+
+				CollectOwnedServicesToDispose(removedServices, servicesToDispose);
 			}
 
-			// Fault outside the lock so awaiter continuations never run while _lock is held.
-			foreach (var (type, tcs) in awaitersToCancel)
+			// Fault and dispose outside the lock, so neither awaiter continuations nor Dispose run while _lock is held.
+			foreach (var (type, tcs) in awaitersToFault)
 			{
 				tcs.TrySetException(new ServiceUnregisteredException(type));
 			}
+
+			DisposeServices(servicesToDispose);
+		}
+
+		// Caller must hold _lock. Only owned services are disposed: their owner has gone, so nobody else will.
+		// A service the caller unregisters by hand, or one without an owner, is never disposed by ServiceKit.
+		private void CollectOwnedServicesToDispose(List<ServiceInfo> removedServices, List<IDisposable> servicesToDispose)
+		{
+			foreach (var serviceInfo in removedServices)
+			{
+				if (!serviceInfo.HasOwner) continue;
+				if (serviceInfo.Service is UnityEngine.Object) continue;
+				if (!(serviceInfo.Service is IDisposable disposable)) continue;
+				if (servicesToDispose.Exists(service => ReferenceEquals(service, disposable))) continue;
+				if (ProvidesAnyType(serviceInfo.Service)) continue;
+
+				servicesToDispose.Add(disposable);
+			}
+		}
+
+		// Caller must hold _lock.
+		private bool ProvidesAnyType(object service)
+		{
+			foreach (var kvp in _readyServices)
+			{
+				if (ReferenceEquals(kvp.Value.Service, service)) return true;
+			}
+
+			foreach (var kvp in _registeredServices)
+			{
+				if (ReferenceEquals(kvp.Value.ServiceInfo.Service, service)) return true;
+			}
+
+			return false;
+		}
+
+		private static void DisposeServices(List<IDisposable> services)
+		{
+			foreach (var service in services)
+			{
+				try
+				{
+					service.Dispose();
+				}
+				catch (Exception exception)
+				{
+					// One failing service must not stop the others being disposed, or break the scene unload.
+					Debug.LogException(exception);
+				}
+			}
+		}
+
+		private static bool IsDestroyedUnityObject(object service)
+		{
+			return service is UnityEngine.Object unityObject && unityObject == null;
+		}
+
+		private static bool IsOwnerDestroyed(ServiceInfo serviceInfo)
+		{
+			return !ReferenceEquals(serviceInfo.OwnerBehaviour, null) && serviceInfo.OwnerBehaviour == null;
+		}
+
+		// Caller must hold _lock. Main thread only: reads the live GameObject's scene.
+		private static void RefreshSceneData(ServiceInfo serviceInfo)
+		{
+			var hasScene = TryGetCurrentScene(serviceInfo, out var scene);
+			serviceInfo.SceneHandle = hasScene ? scene.handle : -1;
+			serviceInfo.IsDontDestroyOnLoad = hasScene && IsDontDestroyOnLoadScene(scene);
+
+#if UNITY_EDITOR
+			serviceInfo.DebugData.SceneHandle = serviceInfo.SceneHandle;
+			serviceInfo.DebugData.IsDontDestroyOnLoad = serviceInfo.IsDontDestroyOnLoad;
+			if (hasScene)
+			{
+				serviceInfo.DebugData.SceneName = scene.name;
+			}
+#endif
+		}
+
+		// The scene a service belongs to now: its owner scene, else the scene of its owner MonoBehaviour,
+		// else the scene of its own MonoBehaviour. False for a plain C# service without a live owner.
+		private static bool TryGetCurrentScene(ServiceInfo serviceInfo, out Scene scene)
+		{
+			if (serviceInfo.OwnerScene.HasValue)
+			{
+				scene = serviceInfo.OwnerScene.Value;
+				return true;
+			}
+
+			var sceneObject = serviceInfo.OwnerBehaviour != null
+				? serviceInfo.OwnerBehaviour
+				: serviceInfo.Service as MonoBehaviour;
+
+			if (sceneObject != null)
+			{
+				scene = sceneObject.gameObject.scene;
+				return true;
+			}
+
+			scene = default;
+			return false;
+		}
+
+		// Both DontDestroyOnLoad and addressable scenes have buildIndex == -1,
+		// so we check both name and buildIndex to reduce false positives.
+		private static bool IsDontDestroyOnLoadScene(Scene scene)
+		{
+			return scene.name == DontDestroyOnLoadSceneName && scene.buildIndex == -1;
 		}
 
 		public void ClearServices()
@@ -941,6 +1175,7 @@ namespace Nonatomic.ServiceKit
 #else
 			var awaitersToCancel = new List<(Type type, TaskCompletionSource<object> tcs)>();
 #endif
+			CancellationTokenRegistration[] ownerSubscriptions;
 
 			lock (_lock)
 			{
@@ -955,8 +1190,16 @@ namespace Nonatomic.ServiceKit
 				_registeredServices.Clear();
 				_trackedScenes.Clear();
 
+				ownerSubscriptions = _ownerSubscriptions.Values.ToArray();
+				_ownerSubscriptions.Clear();
+
 				// Clear dependency graph and exemptions
 				_dependencyGraph.ClearAll();
+			}
+
+			foreach (var subscription in ownerSubscriptions)
+			{
+				subscription.Dispose();
 			}
 
 			// Fault outside the lock so awaiter continuations never run while _lock is held.
@@ -991,10 +1234,7 @@ namespace Nonatomic.ServiceKit
 			{
 				var scene = sceneBehaviour.gameObject.scene;
 				info.SceneHandle = scene.handle;
-
-				// Both DontDestroyOnLoad and addressable scenes have buildIndex == -1,
-				// so we check both name and buildIndex to reduce false positives.
-				info.IsDontDestroyOnLoad = scene.name == "DontDestroyOnLoad" && scene.buildIndex == -1;
+				info.IsDontDestroyOnLoad = IsDontDestroyOnLoadScene(scene);
 			}
 			else
 			{
@@ -1133,7 +1373,11 @@ namespace Nonatomic.ServiceKit
 			if (ServiceKitSettings.Instance.AutoCleanupOnSceneUnload)
 			{
 				UnregisterServicesFromScene(scene);
+				return;
 			}
+
+			// A service registered with an owner asked to go with it, whatever the automatic cleanup setting.
+			RemoveServices(serviceInfo => serviceInfo.HasOwner && ShouldRemoveOnSceneUnload(serviceInfo, scene));
 		}
 
 		private void OnEnable()
