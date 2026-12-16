@@ -181,6 +181,8 @@ namespace Nonatomic.ServiceKit.Editor.PropertyDrawer
 					// Unique name - just show the name
 					baseName = locator.name;
 				}
+
+				baseName += DescribeScope(locator);
 				
 				// Mark the configured default
 				if (configuredDefault != null && locator == configuredDefault)
@@ -194,6 +196,16 @@ namespace Nonatomic.ServiceKit.Editor.PropertyDrawer
 			}
 			
 			return (locators, displayNames);
+		}
+
+		// A scoped locator is listed with its parent, so it is not mistaken for a project-wide one.
+		private static string DescribeScope(ServiceKitLocator locator)
+		{
+			if (!(locator is ScopedServiceKitLocator scopedLocator)) return string.Empty;
+
+			return scopedLocator.Parent != null
+				? $" (scope of {scopedLocator.Parent.name})"
+				: " (scope, no parent)";
 		}
 
 		// Static method to invalidate cache when assets change
@@ -262,7 +274,7 @@ namespace Nonatomic.ServiceKit.Editor.PropertyDrawer
 
 				if (_cachedLocators != null && _cachedLocators.Count > 0)
 				{
-					defaultLocator = _cachedLocators[0];
+					defaultLocator = _cachedLocators.FirstOrDefault(locator => !(locator is ScopedServiceKitLocator));
 				}
 			}
 
@@ -280,7 +292,8 @@ namespace Nonatomic.ServiceKit.Editor.PropertyDrawer
 		/// </summary>
 		private ServiceKitLocator GetPriorityBasedDefaultLocator()
 		{
-			return GetStaticPriorityBasedDefaultLocator() ?? (_cachedLocators?.FirstOrDefault());
+			return GetStaticPriorityBasedDefaultLocator()
+				?? _cachedLocators?.FirstOrDefault(locator => !(locator is ScopedServiceKitLocator));
 		}
 
 		/// <summary>
@@ -302,8 +315,8 @@ namespace Nonatomic.ServiceKit.Editor.PropertyDrawer
 				return configuredDefault;
 			}
 
-			// PRIORITY 1: Package-included ServiceKit (for consistent fallback)
-			var allLocators = AssetUtils.FindAssetsByType<ServiceKitLocator>();
+			// PRIORITY 1: Package-included ServiceKit (for consistent fallback). Scoped locators are never a default.
+			var allLocators = ServiceKitLocatorAssets.FindDefaultCandidates();
 			if (allLocators != null && allLocators.Count > 0)
 			{
 				var packageServiceKit = GetPackageIncludedServiceKit(allLocators);

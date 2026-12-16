@@ -33,7 +33,7 @@ namespace Nonatomic.ServiceKit.Editor
 			}
 		}
 
-		private static void ClearAllServiceKitLocators()
+		internal static void ClearAllServiceKitLocators()
 		{
 			// Find all ServiceKitLocator assets in the project
 			var guids = AssetDatabase.FindAssets("t:ServiceKitLocator");

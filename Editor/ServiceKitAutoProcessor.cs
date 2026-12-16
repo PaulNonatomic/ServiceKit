@@ -170,7 +170,7 @@ namespace Nonatomic.ServiceKit.Editor
 				return configuredDefault;
 			}
 
-			var allLocators = AssetUtils.FindAssetsByType<ServiceKitLocator>();
+			var allLocators = ServiceKitLocatorAssets.FindDefaultCandidates();
 			if (allLocators == null || allLocators.Count == 0) return null;
 
 			// If only one locator, use it

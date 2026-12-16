@@ -334,6 +334,24 @@ namespace Nonatomic.ServiceKit
 			return false;
 		}
 
+		/// <summary>
+		/// The locator that answers lookups of <paramref name="serviceType"/>: this one. A
+		/// <see cref="ScopedServiceKitLocator"/> answers the types it holds and passes the rest to its parent.
+		/// </summary>
+		private protected virtual ServiceKitLocator LocatorFor(Type serviceType)
+		{
+			return this;
+		}
+
+		/// <summary>True if this locator itself holds a registration of <paramref name="serviceType"/>, ready or not.</summary>
+		private protected bool IsRegisteredHere(Type serviceType)
+		{
+			lock (_lock)
+			{
+				return _registeredServices.ContainsKey(serviceType) || _readyServices.ContainsKey(serviceType);
+			}
+		}
+
 		// Caller must hold _lock.
 		private bool TryGetServiceInfo(Type serviceType, out ServiceInfo serviceInfo)
 		{
@@ -504,6 +522,9 @@ namespace Nonatomic.ServiceKit
 
 		public object GetService(Type serviceType)
 		{
+			var locator = LocatorFor(serviceType);
+			if (!ReferenceEquals(locator, this)) return locator.GetService(serviceType);
+
 			lock (_lock)
 			{
 				return _readyServices.TryGetValue(serviceType, out var serviceInfo)
@@ -519,10 +540,10 @@ namespace Nonatomic.ServiceKit
 
 		public bool IsServiceRegistered(Type serviceType)
 		{
-			lock (_lock)
-			{
-				return _registeredServices.ContainsKey(serviceType) || _readyServices.ContainsKey(serviceType);
-			}
+			var locator = LocatorFor(serviceType);
+			if (!ReferenceEquals(locator, this)) return locator.IsServiceRegistered(serviceType);
+
+			return IsRegisteredHere(serviceType);
 		}
 
 		public bool IsServiceReady<T>() where T : class
@@ -532,6 +553,9 @@ namespace Nonatomic.ServiceKit
 
 		public bool IsServiceReady(Type serviceType)
 		{
+			var locator = LocatorFor(serviceType);
+			if (!ReferenceEquals(locator, this)) return locator.IsServiceReady(serviceType);
+
 			lock (_lock)
 			{
 				return _readyServices.ContainsKey(serviceType);
@@ -572,6 +596,9 @@ namespace Nonatomic.ServiceKit
 
 		public bool TryGetService(Type serviceType, out object service)
 		{
+			var locator = LocatorFor(serviceType);
+			if (!ReferenceEquals(locator, this)) return locator.TryGetService(serviceType, out service);
+
 			lock (_lock)
 			{
 				if (_readyServices.TryGetValue(serviceType, out var serviceInfo))
@@ -591,6 +618,9 @@ namespace Nonatomic.ServiceKit
 		/// </summary>
 		public ServiceResolutionStatus TryResolveService(Type serviceType, out object service)
 		{
+			var locator = LocatorFor(serviceType);
+			if (!ReferenceEquals(locator, this)) return locator.TryResolveService(serviceType, out service);
+
 			lock (_lock)
 			{
 				if (_readyServices.TryGetValue(serviceType, out var serviceInfo))
@@ -629,9 +659,22 @@ namespace Nonatomic.ServiceKit
 		/// <see cref="ServiceUnregisteredException"/> if the service is removed while the caller waits.
 		/// </summary>
 #if SERVICEKIT_UNITASK
-		public async UniTask<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
+		public UniTask<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
 #else
-		public async Task<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
+		public Task<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
+#endif
+		{
+			return WaitForServiceAsync(serviceType, cancellationToken);
+		}
+
+		/// <summary>
+		/// The body of <see cref="GetServiceAsync(Type, CancellationToken)"/>: waits in this locator. A
+		/// <see cref="ScopedServiceKitLocator"/> also waits in its parent.
+		/// </summary>
+#if SERVICEKIT_UNITASK
+		private protected virtual async UniTask<object> WaitForServiceAsync(Type serviceType, CancellationToken cancellationToken)
+#else
+		private protected virtual async Task<object> WaitForServiceAsync(Type serviceType, CancellationToken cancellationToken)
 #endif
 		{
 			ServiceWaiter waiter;
@@ -647,10 +690,7 @@ namespace Nonatomic.ServiceKit
 				AddWaiter(serviceType, waiter);
 			}
 
-			var defaultTimeoutSeconds = cancellationToken.CanBeCanceled ? 0f : ServiceKitSettings.Instance.DefaultTimeout;
-			using var defaultTimeout = defaultTimeoutSeconds > 0f
-				? new CancellationTokenSource(TimeSpan.FromSeconds(defaultTimeoutSeconds))
-				: null;
+			using var defaultTimeout = StartDefaultTimeout(cancellationToken, out var defaultTimeoutSeconds);
 			var waitToken = defaultTimeout?.Token ?? cancellationToken;
 
 			try
@@ -701,7 +741,17 @@ namespace Nonatomic.ServiceKit
 			return false;
 		}
 
-		private string BuildWaitTimeoutMessage(Type serviceType, float timeoutSeconds)
+		/// <summary>
+		/// Starts the default timeout for a wait whose caller passed no cancellable token. Returns null when the
+		/// caller's token decides how long to wait, or when DefaultTimeout is not positive.
+		/// </summary>
+		private protected static CancellationTokenSource StartDefaultTimeout(CancellationToken callerToken, out float timeoutSeconds)
+		{
+			timeoutSeconds = callerToken.CanBeCanceled ? 0f : ServiceKitSettings.Instance.DefaultTimeout;
+			return timeoutSeconds > 0f ? new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)) : null;
+		}
+
+		private protected string BuildWaitTimeoutMessage(Type serviceType, float timeoutSeconds)
 		{
 			var state = IsServiceRegistered(serviceType) ? "is registered but never became ready" : "was never registered";
 			return $"Timed out after {timeoutSeconds:0.##}s waiting for {serviceType.Name}: it {state}. " +
