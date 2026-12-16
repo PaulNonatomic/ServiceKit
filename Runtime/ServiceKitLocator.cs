@@ -664,9 +664,20 @@ namespace Nonatomic.ServiceKit
 			{
 				// The service may have become ready as the wait was cancelled.
 				if (TryGetReadyService(serviceType, out var readyService)) return readyService;
-				if (defaultTimeout == null || exception is ServiceUnregisteredException) throw;
 
-				throw new TimeoutException(BuildWaitTimeoutMessage(serviceType, defaultTimeoutSeconds));
+				if (defaultTimeout != null && defaultTimeout.IsCancellationRequested)
+				{
+					throw new TimeoutException(BuildWaitTimeoutMessage(serviceType, defaultTimeoutSeconds));
+				}
+
+				// Neither the caller nor the timeout cancelled the wait, so the service was removed. UniTask reports
+				// a waiter failed with an OperationCanceledException as a plain cancellation; restore the type.
+				if (!cancellationToken.IsCancellationRequested && !(exception is ServiceUnregisteredException))
+				{
+					throw new ServiceUnregisteredException(serviceType);
+				}
+
+				throw;
 			}
 			finally
 			{
