@@ -18,7 +18,6 @@ namespace Nonatomic.ServiceKit
 			public Type ServiceType { get; set; }
 			public HashSet<Type> Dependencies { get; } = new HashSet<Type>();
 			public Dictionary<Type, string> DependencyFields { get; } = new Dictionary<Type, string>();
-			public bool IsResolving { get; set; }
 
 			// A type's [InjectService] fields are immutable, so its edges only need building once.
 			public bool DependenciesPopulated { get; set; }
@@ -106,43 +105,55 @@ namespace Nonatomic.ServiceKit
 			return DetectCircularDependency(serviceType);
 		}
 
+		/// <summary>
+		/// Tracks an in-flight injection of <paramref name="serviceType"/>. Several instances of one type can be
+		/// injecting at once (for example one per player), so each injection is tracked by its own source.
+		/// </summary>
 		public void RegisterResolving(Type serviceType, CancellationTokenSource cts)
 		{
 			lock (_graphLock)
 			{
-				_resolvingCancellations[serviceType] = cts;
+				if (!_resolvingCancellations.TryGetValue(serviceType, out var sources))
+				{
+					sources = new List<CancellationTokenSource>();
+					_resolvingCancellations[serviceType] = sources;
+				}
+
+				sources.Add(cts);
 			}
 		}
 
-		public void UnregisterResolving(Type serviceType)
+		public void UnregisterResolving(Type serviceType, CancellationTokenSource cts)
 		{
 			lock (_graphLock)
 			{
-				_resolvingCancellations.Remove(serviceType);
+				// The list is kept when it empties: injections of the same type come and go all the time.
+				if (_resolvingCancellations.TryGetValue(serviceType, out var sources))
+				{
+					sources.Remove(cts);
+				}
 			}
 		}
 
-		public void SetResolving(Type serviceType, bool isResolving)
-		{
-			lock (_graphLock)
-			{
-				var node = GetOrCreate(serviceType);
-				node.IsResolving = isResolving;
-			}
-		}
-
+		/// <summary>Cancels every in-flight injection of every type in the cycle.</summary>
 		public void CancelCircularChain(IReadOnlyList<Type> typesInPath)
 		{
+			var sourcesToCancel = new List<CancellationTokenSource>();
 			lock (_graphLock)
 			{
-				foreach (var kvp in _resolvingCancellations.ToList())
+				foreach (var type in typesInPath)
 				{
-					if (!typesInPath.Contains(kvp.Key))
+					if (_resolvingCancellations.TryGetValue(type, out var sources))
 					{
-						continue;
+						sourcesToCancel.AddRange(sources);
 					}
-					try { kvp.Value.Cancel(); } catch { /* ignore */ }
 				}
+			}
+
+			// Cancelled outside the lock: cancellation callbacks run inline and may call back into the graph.
+			foreach (var source in sourcesToCancel)
+			{
+				try { source.Cancel(); } catch { /* ignore */ }
 			}
 		}
 
@@ -226,7 +237,7 @@ namespace Nonatomic.ServiceKit
 					{
 						report += " (no dependencies)";
 					}
-					if (kvp.Value.IsResolving)
+					if (_resolvingCancellations.TryGetValue(kvp.Key, out var sources) && sources.Count > 0)
 					{
 						report += " [RESOLVING]";
 					}
@@ -242,9 +253,12 @@ namespace Nonatomic.ServiceKit
 				_dependencyGraph.Clear();
 				_circularExempt.Clear();
 				_servicesWithCircularErrors.Clear();
-				foreach (var cts in _resolvingCancellations.Values)
+				foreach (var sources in _resolvingCancellations.Values)
 				{
-					try { cts.Cancel(); } catch { }
+					foreach (var cts in sources)
+					{
+						try { cts.Cancel(); } catch { }
+					}
 				}
 				_resolvingCancellations.Clear();
 			}
@@ -305,7 +319,7 @@ namespace Nonatomic.ServiceKit
 
 		private readonly object _graphLock = new object();
 		private readonly Dictionary<Type, DependencyNode> _dependencyGraph = new Dictionary<Type, DependencyNode>();
-		private readonly Dictionary<Type, CancellationTokenSource> _resolvingCancellations = new Dictionary<Type, CancellationTokenSource>();
+		private readonly Dictionary<Type, List<CancellationTokenSource>> _resolvingCancellations = new Dictionary<Type, List<CancellationTokenSource>>();
 		private readonly HashSet<Type> _circularExempt = new HashSet<Type>();
 		private readonly HashSet<Type> _servicesWithCircularErrors = new HashSet<Type>();
 	}
