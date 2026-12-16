@@ -627,6 +627,44 @@ Services owned by a MonoBehaviour go the moment it is destroyed, as long as it h
 
 ServiceKit only disposes services whose owner went. A service you unregister yourself, or one registered without an owner, is yours to dispose. Owned services go with their owner even when `AutoCleanupOnSceneUnload` is off. Register owned services from the main thread. The same is available without the fluent API through `IServiceOwnerRegistry.SetServiceOwner`, which `ServiceKitLocator` implements.
 
+### Scoped Locators (Optional)
+
+Most projects need one locator. Reach for a `ScopedServiceKitLocator` when part of the game comes and goes while the rest stays: a hub or session that stays loaded while minigame scenes load and unload, each with services of its own.
+
+A scoped locator holds one scope's services and has a `Parent`, a longer-lived locator such as the session's. Lookups through the scope (`GetService`, `TryGetService`, `IsServiceRegistered`, `IsServiceReady`, `TryResolveService`, `GetServiceAsync`, and so injection) answer from the scope when it holds the type and from the parent otherwise. The parent never sees the scope's services. Registration, readiness, owners and scene clean-up work exactly as with any locator.
+
+**Setting one up in the Inspector**
+1. Create it with `Assets > Create > ServiceKit > Scoped ServiceKitLocator`, one per scope, for example `MinigameLocator`.
+2. Set its `Parent` to the session's locator.
+3. Assign the scoped locator to the `ServiceKitLocator` field of the scope's `ServiceKitBehaviour`s and `ServiceKitConsumer`s. Locator lists show it as `MinigameLocator (scope of SessionLocator)`. The editor never picks a scoped locator by itself when it fills an empty locator field, so this step is always done by hand.
+
+```csharp
+// In the minigame scene: a ServiceKitBehaviour whose ServiceKitLocator field is the scoped locator
+[Service(typeof(IScoreKeeper))]
+public class ScoreKeeper : ServiceKitBehaviour, IScoreKeeper
+{
+    [InjectService] private IPlayerProfiles _profiles; // a session service, found through Parent
+}
+
+// A plain C# service for the minigame: register it in the scope, owned by the minigame's scene
+_minigameLocator.Register(new RoundTimer())
+    .As<IRoundTimer>()
+    .OwnedBy(gameObject.scene)
+    .Ready();
+```
+
+When the minigame scene unloads, its `ServiceKitBehaviour`s and its scene-owned services leave the scope, and the scope is empty and ready for the next load. The session's services are untouched.
+
+**Dependencies point to longer-lived scopes only.** A minigame service may depend on session services; a session service must never depend on a minigame service. The session cannot see them, so such a dependency would wait and then time out, and it would tie the session to something that is about to go. If the session needs to hear from a minigame, have the minigame call a session service.
+
+Details:
+- A service registered in the scope hides a parent service of the same type, inside the scope only.
+- `GetServiceAsync` for a type registered in neither locator waits in both; whichever registers it first answers. Without a cancellable token the usual default timeout applies to the wait as a whole.
+- Scopes can nest: a scope's `Parent` can itself be a scoped locator.
+- A lookup that needs the parent throws `InvalidOperationException` if `Parent` is missing or the chain of parents loops back.
+- Lookups fall back whether the scope is held as `ScopedServiceKitLocator`, `ServiceKitLocator` or `IServiceLocator`.
+- Leaving play mode in the editor clears scoped locator assets like any other locator.
+
 ### Asynchronous Service Resolution
 
 Wait for services that may not be immediately available (or ready):
@@ -653,6 +691,15 @@ public class LateInitializer : MonoBehaviour
     }
 }
 ```
+
+A caller that passes a cancellable token decides how long to wait. Without one, `GetServiceAsync` gives up after `DefaultTimeout` seconds from ServiceKit Settings (30 by default) and throws a `TimeoutException` naming the service, so a service that never arrives fails loudly instead of hanging the caller. To wait with no time limit, pass a token that ends with the caller, such as `destroyCancellationToken`, or `Application.exitCancellationToken` for the whole session:
+
+```csharp
+// Waits as long as this object lives, however long that is
+var audioService = await _serviceKit.GetServiceAsync<IAudioService>(destroyCancellationToken);
+```
+
+If the service is unregistered while you wait (for example its scene unloads), the wait fails at once with `ServiceUnregisteredException`. A wait that ends, however it ends, leaves nothing behind in the locator.
 
 ### Optional Dependencies
 
@@ -860,6 +907,7 @@ ServiceResolutionStatus TryResolveService(Type serviceType, out object service);
 
 // Asynchronous Access (automatically uses UniTask when available)
 Task<T> GetServiceAsync<T>(CancellationToken cancellationToken = default) where T : class;
+// Without a cancellable token, gives up after DefaultTimeout with a TimeoutException
 // Returns UniTask<T> when UniTask package is installed
 
 // Dependency Injection
@@ -959,7 +1007,7 @@ Create a settings asset via `Assets > Create > ServiceKit > Settings` (loaded fr
 
 | Setting | Default | Effect |
 |---------|---------|--------|
-| `DefaultTimeout` | `30` | Seconds `WithTimeout()` waits before failing |
+| `DefaultTimeout` | `30` | Seconds `WithTimeout()`, and `GetServiceAsync` without a cancellable token, wait before failing |
 | `AutoCleanupOnSceneUnload` | `true` | Unregister scene `MonoBehaviour` services when their scene unloads. Services registered with an owner (`OwnedBy`) go with their owner either way |
 | `WarnOnDestroyedRegistration` | `true` | Log a warning when a destroyed object is registered |
 | `DebugLogging` | `false` | Verbose registration/ready logging (editor) |
@@ -1167,7 +1215,7 @@ _serviceKit.Register(audioService).As<IAudioService>().Ready();
 
 ServiceKit provides first-class support for unit testing through the `UseLocator()` method, which allows you to inject mock or test instances of `IServiceKitLocator` without requiring Unity's serialized field assignment.
 
-**Important:** When using `AddComponent<T>()` to create a `ServiceKitBehaviour`, Unity calls `Awake()` immediately—before you can assign a locator. `UseLocator()` handles this automatically by triggering registration if it was skipped during `Awake()`.
+**Important:** When using `AddComponent<T>()` to create a `ServiceKitBehaviour` or `ServiceKitConsumer` in play mode, Unity calls `Awake()` immediately, before you can assign a locator. A locator assigned straight afterwards, through the field or `UseLocator()`, is still used: the object is registered, injected, initialised and readied as normal. One that has no locator by then logs an error and is not set up. You can also create the GameObject inactive, assign the locator, then activate it. In edit mode tests `Awake()` does not run, so call the steps yourself as below.
 
 ### Testing with Mocks
 

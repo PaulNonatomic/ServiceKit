@@ -63,117 +63,62 @@ namespace Nonatomic.ServiceKit.Editor
 		/// <summary>
 		/// Process pending auto-assignments for project assets
 		/// </summary>
-		private static void ProcessPendingAutoAssignments()
+		internal static void ProcessPendingAutoAssignments()
 		{
 			var defaultLocator = GetDefaultServiceKitLocator();
 			if (defaultLocator == null) return;
 
-			var processedCount = 0;
-			
-			// Find all loaded prefabs and process them
-			var allObjects = Resources.FindObjectsOfTypeAll<MonoBehaviour>();
-			
-			foreach (var obj in allObjects)
+			var changedAssetPaths = new HashSet<string>();
+
+			// Only loaded components whose type has a ServiceKitLocator field can need one.
+			foreach (var componentType in ServiceKitLocatorFields.ComponentTypes)
 			{
-				if (obj == null) continue;
-				
-				// Skip objects that are not assets (scene objects will be handled separately)
-				if (!EditorUtility.IsPersistent(obj)) continue;
-
-				// Never modify package assets: they are read-only when installed from a registry or git,
-				// and belong to someone else when embedded.
-				var assetPath = AssetDatabase.GetAssetPath(obj);
-				if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.Ordinal)) continue;
-
-				var serializedObject = new SerializedObject(obj);
-				if (ProcessObjectForAutoAssignment(serializedObject, defaultLocator))
+				foreach (var component in Resources.FindObjectsOfTypeAll(componentType))
 				{
-					serializedObject.ApplyModifiedProperties();
-					EditorUtility.SetDirty(obj);
-					processedCount++;
+					if (component == null) continue;
+
+					// Skip objects that are not assets (scene objects will be handled separately)
+					if (!EditorUtility.IsPersistent(component)) continue;
+
+					// Never modify package assets: they are read-only when installed from a registry or git,
+					// and belong to someone else when embedded.
+					var assetPath = AssetDatabase.GetAssetPath(component);
+					if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.Ordinal)) continue;
+
+					if (!ServiceKitLocatorFields.AssignEmptyFields(component, defaultLocator)) continue;
+
+					EditorUtility.SetDirty(component);
+					changedAssetPaths.Add(assetPath);
 				}
 			}
 
-			if (processedCount > 0)
-			{
-				AssetDatabase.SaveAssets();
-			}
+			// Save what this pass changed, and nothing else: other unsaved work in the project stays unsaved.
+			ServiceKitLocatorFields.SaveAssets(changedAssetPaths);
 		}
 
 		/// <summary>
 		/// Process scene objects for auto-assignment
 		/// </summary>
-		private static void ProcessSceneAutoAssignments()
+		internal static void ProcessSceneAutoAssignments()
 		{
 			var defaultLocator = GetDefaultServiceKitLocator();
 			if (defaultLocator == null) return;
 
-			var processedCount = 0;
-			var allObjects = Object.FindObjectsOfType<MonoBehaviour>();
-
-			foreach (var obj in allObjects)
+			// Only components whose type has a ServiceKitLocator field, not every MonoBehaviour in the open scenes.
+			foreach (var componentType in ServiceKitLocatorFields.ComponentTypes)
 			{
-				if (obj == null) continue;
-
-				var serializedObject = new SerializedObject(obj);
-				if (ProcessObjectForAutoAssignment(serializedObject, defaultLocator))
+				foreach (var component in Object.FindObjectsByType(componentType, FindObjectsInactive.Exclude, FindObjectsSortMode.None))
 				{
-					serializedObject.ApplyModifiedProperties();
-					EditorUtility.SetDirty(obj);
-					processedCount++;
+					if (component == null) continue;
+
+					if (ServiceKitLocatorFields.AssignEmptyFields(component, defaultLocator))
+					{
+						EditorUtility.SetDirty(component);
+					}
 				}
 			}
 
 			// No need to save assets for scene objects - they're saved with the scene
-		}
-
-		/// <summary>
-		/// Process a single object for ServiceKitLocator auto-assignment
-		/// </summary>
-		private static bool ProcessObjectForAutoAssignment(SerializedObject serializedObject, ServiceKitLocator defaultLocator)
-		{
-			var modified = false;
-			var property = serializedObject.GetIterator();
-
-			if (property.NextVisible(true))
-			{
-				do
-				{
-					if (property.propertyType == SerializedPropertyType.ObjectReference &&
-						property.objectReferenceValue == null)
-					{
-						// Check if this field expects a ServiceKitLocator
-						var fieldType = GetPropertyFieldType(property);
-						if (fieldType == typeof(ServiceKitLocator))
-						{
-							property.objectReferenceValue = defaultLocator;
-							modified = true;
-						}
-					}
-				}
-				while (property.NextVisible(false));
-			}
-
-			return modified;
-		}
-
-		/// <summary>
-		/// Get the field type of a SerializedProperty using reflection
-		/// </summary>
-		private static System.Type GetPropertyFieldType(SerializedProperty property)
-		{
-			var targetObject = property.serializedObject.targetObject;
-			if (targetObject == null) return null;
-			
-			var targetType = targetObject.GetType();
-			
-			// Navigate to the field through the property path
-			var fieldInfo = targetType.GetField(property.name, 
-				System.Reflection.BindingFlags.Instance | 
-				System.Reflection.BindingFlags.Public | 
-				System.Reflection.BindingFlags.NonPublic);
-			
-			return fieldInfo?.FieldType;
 		}
 
 		/// <summary>
@@ -225,7 +170,7 @@ namespace Nonatomic.ServiceKit.Editor
 				return configuredDefault;
 			}
 
-			var allLocators = AssetUtils.FindAssetsByType<ServiceKitLocator>();
+			var allLocators = ServiceKitLocatorAssets.FindDefaultCandidates();
 			if (allLocators == null || allLocators.Count == 0) return null;
 
 			// If only one locator, use it

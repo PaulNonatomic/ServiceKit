@@ -1,4 +1,19 @@
-## [3.2.0] - 2026-12-01
+## [3.3.0] - 2026-12-16
+
+### Changed
+- **`GetServiceAsync` without a cancellable token now gives up after `DefaultTimeout`** (ServiceKit Settings, 30 seconds by default) and throws a `TimeoutException` that names the service and says whether it was ever registered. It used to wait forever, so a service that never arrived hung its caller without a word. A caller that passes a cancellable token still decides how long to wait; to wait with no time limit, pass one, such as `destroyCancellationToken` or `Application.exitCancellationToken`. The timeout runs on wall-clock time. Injection is unaffected: it always passes its own token.
+- **A `ServiceKitConsumer` or `ServiceKitBehaviour` with no locator now logs an error** naming the object, and is not registered, injected or initialised. It used to log a warning, run `InitializeService` without its dependencies, and leave anything that needed it to time out 30 seconds later. A locator assigned straight after `AddComponent`, through the field or `UseLocator()`, still counts, and the object is then fully set up: registered, injected, initialised and readied. Before, it was only registered and never became ready. Play mode tests that add one of these components and never give it a locator now see the error.
+
+### Fixed
+- Each cancelled `GetServiceAsync` call left a forwarding continuation on a shared waiter, kept until the service arrived, which might be never. Every caller now has its own waiter, removed when its wait ends: completed, cancelled, timed out or failed.
+- Editor auto-assignment saved every unsaved asset in the project (`AssetDatabase.SaveAssets`) whenever it filled a locator field. The loaded-asset pass, the imported-prefab pass and the Tools menu pass now save only the prefabs they changed, and creating the settings asset saves only that asset.
+- Editor auto-assignment walked every serialized property of every MonoBehaviour in the open scenes on each hierarchy change. It now visits only components whose type has a serialized `ServiceKitLocator` field, worked out once per domain reload, and reads only those fields.
+- In the UniTask build, a wait for a service that was then removed failed with a plain `OperationCanceledException`, because UniTask turns a failure set with an `OperationCanceledException` into a cancellation. It now fails with `ServiceUnregisteredException`, as in the Task build.
+
+### Added
+- **`ScopedServiceKitLocator`, an optional locator for one scope's services** (for example a minigame scene's) under a longer-lived `Parent` (the session's). Lookups through it, injection included, answer from the scope when it holds the type and from the parent chain otherwise; the parent never sees the scope's services. Registration, readiness, owners and scene clean-up are those of any locator. `GetServiceAsync` for a type registered nowhere waits in both, and the first to register it answers. A lookup that needs a missing `Parent`, or a chain of parents that loops back, throws `InvalidOperationException`. Create one with `Assets > Create > ServiceKit > Scoped ServiceKitLocator`. Locator lists show it with its parent, and the editor never picks one as the default for empty locator fields. Nothing changes for a project that does not use it.
+
+## [3.2.0] - 2026-12-16
 
 ### Fixed
 - **Editor crash on first import.** `ServiceKitLocatorAutoAssigner` opened every imported scene from inside the import callback, including scenes in packages, which crashed the editor when a project was first imported. Scenes are no longer processed during import (open scenes are already handled by `ServiceKitAutoProcessor`, and the Tools menu item covers the rest). Imported prefabs are processed after the import finishes, and only those under `Assets/`.
