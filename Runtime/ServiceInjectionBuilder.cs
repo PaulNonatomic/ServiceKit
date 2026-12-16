@@ -219,8 +219,7 @@ namespace Nonatomic.ServiceKit
 			}
 			finally
 			{
-				_dependencyGraph?.SetResolving(_targetServiceType, false);
-				_dependencyGraph?.UnregisterResolving(_targetServiceType);
+				_dependencyGraph?.UnregisterResolving(_targetServiceType, resolutionCts);
 				resolutionCts.Dispose();
 				timeoutCts?.Dispose();
 				timeoutReg?.Dispose();
@@ -254,7 +253,6 @@ namespace Nonatomic.ServiceKit
 		private void RegisterDependenciesForCircularDetection(IReadOnlyList<FieldInfo> fieldsToInject)
 		{
 			_dependencyGraph?.UpdateForTarget(_targetServiceType, fieldsToInject);
-			_dependencyGraph?.SetResolving(_targetServiceType, true);
 		}
 
 		// Synchronous resolution for the all-ready fast path. Returns true only if EVERY field's service

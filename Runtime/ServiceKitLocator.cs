@@ -814,7 +814,9 @@ namespace Nonatomic.ServiceKit
 				}
 #endif
 
-				if (_serviceAwaiters.TryGetValue(serviceType, out var tcs))
+				// Fail waiters only when a registration was removed. Unregistering a type that was never
+				// registered must not fail callers that are waiting for it to arrive.
+				if (removed && _serviceAwaiters.TryGetValue(serviceType, out var tcs))
 				{
 					_serviceAwaiters.Remove(serviceType);
 					awaiterToCancel = tcs;
