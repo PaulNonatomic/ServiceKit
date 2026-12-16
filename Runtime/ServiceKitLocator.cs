@@ -35,24 +35,8 @@ namespace Nonatomic.ServiceKit
 	/// registry and dependency graph.
 	/// </summary>
 	[CreateAssetMenu(fileName = "ServiceKit", menuName = "ServiceKit/ServiceKitLocator")]
-	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry, IServiceOwnerRegistry, IServiceLifecycleEvents
+	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry, IServiceOwnerRegistry
 	{
-		/// <summary>
-		/// Raised after a service type is registered (not ready yet). See <see cref="IServiceLifecycleEvents"/>
-		/// for the threading and re-entrancy rules.
-		/// </summary>
-		public event Action<ServiceInfo> ServiceRegistered;
-
-		/// <summary>
-		/// Raised after a registered service type becomes ready. See <see cref="IServiceLifecycleEvents"/>.
-		/// </summary>
-		public event Action<ServiceInfo> ServiceReady;
-
-		/// <summary>
-		/// Raised after a service type is unregistered, whatever the cause. See <see cref="IServiceLifecycleEvents"/>.
-		/// </summary>
-		public event Action<ServiceInfo> ServiceUnregistered;
-
 		private const string DontDestroyOnLoadSceneName = "DontDestroyOnLoad";
 
 		private readonly Dictionary<Type, ServiceInfo> _readyServices = new Dictionary<Type, ServiceInfo>();
@@ -143,10 +127,6 @@ namespace Nonatomic.ServiceKit
 					" from a destroyed object; it is registered but will not be usable.");
 			}
 
-			ServiceInfo serviceInfo;
-			ServiceInfo replacedServiceInfo = null;
-			var isRefresh = false;
-
 			lock (_lock)
 			{
 				// A type has one provider at a time. Resolve any existing holder before touching state.
@@ -161,13 +141,11 @@ namespace Nonatomic.ServiceKit
 						}
 
 						// Registered but not ready yet: refresh the registration (tags, registeredBy) below.
-						isRefresh = true;
 					}
 					else if (existingService is UnityEngine.Object existingObject && existingObject == null)
 					{
 						// The previous holder was destroyed without unregistering. It can never be used
 						// again, so the new instance replaces it.
-						TryGetServiceInfo(serviceType, out replacedServiceInfo);
 						_readyServices.Remove(serviceType);
 						_registeredServices.Remove(serviceType);
 						_dependencyGraph.InvalidateTarget(serviceType);
@@ -187,7 +165,7 @@ namespace Nonatomic.ServiceKit
 					}
 				}
 
-				serviceInfo = CreateServiceInfo(service, serviceType, registeredBy, tags);
+				var serviceInfo = CreateServiceInfo(service, serviceType, registeredBy, tags);
 
 				// Track circular dependency exemption
 				if (exemptFromCircularDependencyCheck)
@@ -242,16 +220,6 @@ namespace Nonatomic.ServiceKit
 					Debug.Log($"[ServiceKit] Registered {serviceType.Name} (not ready yet) from scene '{serviceInfo.DebugData.SceneName}' by {registeredBy}");
 				}
 #endif
-			}
-
-			if (replacedServiceInfo != null)
-			{
-				RaiseServiceEvent(ServiceUnregistered, replacedServiceInfo);
-			}
-
-			if (!isRefresh)
-			{
-				RaiseServiceEvent(ServiceRegistered, serviceInfo);
 			}
 		}
 
@@ -327,7 +295,6 @@ namespace Nonatomic.ServiceKit
 			}
 
 			CompleteAwaiters(serviceType, registeredInfo.ServiceInfo.Service);
-			RaiseServiceEvent(ServiceReady, registeredInfo.ServiceInfo);
 			return true;
 		}
 
@@ -767,7 +734,6 @@ namespace Nonatomic.ServiceKit
 			if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
 
 			List<ServiceWaiter> waitersToFail = null;
-			ServiceInfo removedServiceInfo;
 			bool removed;
 
 			lock (_lock)
@@ -778,7 +744,6 @@ namespace Nonatomic.ServiceKit
 					return false;
 				}
 
-				TryGetServiceInfo(serviceType, out removedServiceInfo);
 				removed = _readyServices.Remove(serviceType) || _registeredServices.Remove(serviceType);
 
 				_dependencyGraph.RemoveCircularDependencyExemption(serviceType);
@@ -804,7 +769,6 @@ namespace Nonatomic.ServiceKit
 			// Fail outside the lock so waiter continuations never run while _lock is held.
 			// A typed exception lets injection distinguish "service unregistered" from a timeout.
 			FailWaiters(serviceType, waitersToFail);
-			RaiseServiceEvent(ServiceUnregistered, removedServiceInfo);
 			return true;
 		}
 
@@ -982,18 +946,18 @@ namespace Nonatomic.ServiceKit
 
 		/// <summary>
 		/// Removes every registration that matches <paramref name="shouldRemove"/> (run under the lock), fails its
-		/// waiters with <see cref="ServiceUnregisteredException"/>, raises <see cref="ServiceUnregistered"/>, and
-		/// then disposes the owned services it removed that provide no other type. Used when scenes unload, owners
-		/// are destroyed and destroyed services are cleaned up.
+		/// waiters with <see cref="ServiceUnregisteredException"/>, and disposes the owned services it removed that
+		/// provide no other type. Used when scenes unload, owners are destroyed and destroyed services are
+		/// cleaned up.
 		/// </summary>
 		private void RemoveServices(Func<ServiceInfo, bool> shouldRemove)
 		{
 			var waitersToFail = new List<(Type type, List<ServiceWaiter> waiters)>();
-			var removedServices = new List<ServiceInfo>();
 			var servicesToDispose = new List<IDisposable>();
 
 			lock (_lock)
 			{
+				var removedServices = new List<ServiceInfo>();
 
 				foreach (var kvp in _readyServices)
 				{
@@ -1026,16 +990,10 @@ namespace Nonatomic.ServiceKit
 				CollectOwnedServicesToDispose(removedServices, servicesToDispose);
 			}
 
-			// Fail, notify and dispose outside the lock, so neither waiter continuations, handlers nor Dispose run
-			// while _lock is held. Handlers run before Dispose, so they can still read the service.
+			// Fail and dispose outside the lock, so neither waiter continuations nor Dispose run while _lock is held.
 			foreach (var (type, waiters) in waitersToFail)
 			{
 				FailWaiters(type, waiters);
-			}
-
-			foreach (var serviceInfo in removedServices)
-			{
-				RaiseServiceEvent(ServiceUnregistered, serviceInfo);
 			}
 
 			DisposeServices(servicesToDispose);
@@ -1150,7 +1108,6 @@ namespace Nonatomic.ServiceKit
 		public void ClearServices()
 		{
 			var waitersToFail = new List<(Type type, List<ServiceWaiter> waiters)>();
-			var removedServices = new List<ServiceInfo>();
 			CancellationTokenRegistration[] ownerSubscriptions;
 
 			lock (_lock)
@@ -1161,9 +1118,6 @@ namespace Nonatomic.ServiceKit
 					waitersToFail.Add((kvp.Key, kvp.Value));
 				}
 				_serviceAwaiters.Clear();
-
-				removedServices.AddRange(_readyServices.Values);
-				removedServices.AddRange(_registeredServices.Values.Select(registeredInfo => registeredInfo.ServiceInfo));
 
 				_readyServices.Clear();
 				_registeredServices.Clear();
@@ -1192,11 +1146,6 @@ namespace Nonatomic.ServiceKit
 				{
 					// Ignore any exceptions during cleanup
 				}
-			}
-
-			foreach (var serviceInfo in removedServices)
-			{
-				RaiseServiceEvent(ServiceUnregistered, serviceInfo);
 			}
 		}
 
@@ -1418,29 +1367,6 @@ namespace Nonatomic.ServiceKit
 				return _serviceAwaiters.TryGetValue(serviceType, out var waiters) ? waiters.Count : 0;
 			}
 		}
-
-		/// <summary>
-		/// Runs every handler of <paramref name="serviceEvent"/> on the calling thread. Callers invoke it outside
-		/// the lock. A handler that throws is logged and the rest still run, so one bad subscriber cannot break a
-		/// registration or a scene unload.
-		/// </summary>
-		private static void RaiseServiceEvent(Action<ServiceInfo> serviceEvent, ServiceInfo serviceInfo)
-		{
-			if (serviceEvent == null) return;
-
-			foreach (var handler in serviceEvent.GetInvocationList())
-			{
-				try
-				{
-					((Action<ServiceInfo>)handler).Invoke(serviceInfo);
-				}
-				catch (Exception exception)
-				{
-					Debug.LogException(exception);
-				}
-			}
-		}
-
 
 		private void OnSceneUnloaded(Scene scene)
 		{

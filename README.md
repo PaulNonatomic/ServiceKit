@@ -663,56 +663,6 @@ var audioService = await _serviceKit.GetServiceAsync<IAudioService>(destroyCance
 
 If the service is unregistered while you wait (for example its scene unloads), the wait fails at once with `ServiceUnregisteredException`. A wait that ends, however it ends, leaves nothing behind in the locator.
 
-### Following Services as They Come and Go
-
-`ServiceKitLocator` raises events as services change, so long-lived code, such as a hub that outlives the scenes it loads, can pick up a scene's services and drop its references when they leave:
-
-```csharp
-public class Hub : MonoBehaviour
-{
-    [SerializeField] private ServiceKitLocator _serviceKit;
-    private IScoreKeeper _scoreKeeper;
-
-    private void OnEnable()
-    {
-        _serviceKit.ServiceReady += OnServiceReady;
-        _serviceKit.ServiceUnregistered += OnServiceUnregistered;
-    }
-
-    private void OnDisable()
-    {
-        _serviceKit.ServiceReady -= OnServiceReady;
-        _serviceKit.ServiceUnregistered -= OnServiceUnregistered;
-    }
-
-    private void OnServiceReady(ServiceInfo info)
-    {
-        if (info.Service is IScoreKeeper scoreKeeper) _scoreKeeper = scoreKeeper;
-    }
-
-    private void OnServiceUnregistered(ServiceInfo info)
-    {
-        if (ReferenceEquals(info.Service, _scoreKeeper)) _scoreKeeper = null;
-    }
-}
-```
-
-| Event | Raised |
-|-------|--------|
-| `ServiceRegistered` | After a type is registered. It is not ready yet |
-| `ServiceReady` | After a registered type becomes ready |
-| `ServiceUnregistered` | After a type is removed, whatever the cause: `UnregisterService`, its scene unloading, its owner going, `CleanupDestroyedServices`, `ClearServices` or the locator being destroyed |
-
-The rules:
-- Handlers run on the thread that made the change (normally the main thread), after the locator has released its lock and after anything waiting for the service has been released or failed.
-- Handlers may call back into the locator, including registering and unregistering. Events caused by a handler's own changes are raised before that handler returns.
-- A handler that throws is logged; the other handlers still run and the change stands.
-- A service registered as two types raises two events of each kind.
-- An owned service is disposed after its `ServiceUnregistered` handlers have run, so they can still read it.
-- Unsubscribe when the subscriber goes, for example in `OnDisable` or `OnDestroy`.
-
-The events belong to the `IServiceLifecycleEvents` facet, which a custom locator can implement too.
-
 ### Optional Dependencies
 
 Services can be marked as optional using intelligent 3-state dependency resolution:
@@ -1006,8 +956,6 @@ await serviceKit.RegisterServiceAsync(LoadPlayerServiceAsync());
 `ServiceKitLocator` also implements `IServiceInstanceRegistry` (`IsRegisteredInstance`, `ReadyServiceInstance`, `UnregisterServiceInstance`), which act only on behalf of the exact instance that registered a type. `ServiceKitBehaviour` uses it when the locator provides it, so destroying an old provider can never remove the newer provider that replaced it. A custom locator doesn't have to implement it; `ServiceKitBehaviour` falls back to the type-only calls.
 
 It also implements `IServiceOwnerRegistry` (`SetServiceOwner`), which ties a registration to a scene or a MonoBehaviour; the fluent `OwnedBy` calls use it. A custom locator without it can't take `OwnedBy` registrations: they throw `NotSupportedException` before anything registers.
-
-And it implements `IServiceLifecycleEvents` (`ServiceRegistered`, `ServiceReady`, `ServiceUnregistered`); see [Following Services as They Come and Go](#following-services-as-they-come-and-go).
 
 To point a `ServiceKitBehaviour` at your own locator, override `ResolveLocator()`:
 

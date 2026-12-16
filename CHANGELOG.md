@@ -9,9 +9,6 @@
 - Editor auto-assignment saved every unsaved asset in the project (`AssetDatabase.SaveAssets`) whenever it filled a locator field. The loaded-asset pass, the imported-prefab pass and the Tools menu pass now save only the prefabs they changed, and creating the settings asset saves only that asset.
 - Editor auto-assignment walked every serialized property of every MonoBehaviour in the open scenes on each hierarchy change. It now visits only components whose type has a serialized `ServiceKitLocator` field, worked out once per domain reload, and reads only those fields.
 
-### Added
-- **Lifecycle events.** `ServiceRegistered`, `ServiceReady` and `ServiceUnregistered` on `ServiceKitLocator`, through the new `IServiceLifecycleEvents` facet, so long-lived code such as a hub can pick up a scene's services and drop its references when they go. `ServiceUnregistered` is raised for every removal: `UnregisterService`, a scene unloading, an owner going, `CleanupDestroyedServices` and `ClearServices`. Handlers run on the thread that made the change, after the locator has released its lock and after waiters have been released or failed; they may call back into the locator; a handler that throws is logged and the others still run. An owned service is disposed after its `ServiceUnregistered` handlers have run.
-
 ## [3.2.0] - 2026-12-16
 
 ### Fixed
