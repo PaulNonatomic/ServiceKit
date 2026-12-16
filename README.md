@@ -627,6 +627,44 @@ Services owned by a MonoBehaviour go the moment it is destroyed, as long as it h
 
 ServiceKit only disposes services whose owner went. A service you unregister yourself, or one registered without an owner, is yours to dispose. Owned services go with their owner even when `AutoCleanupOnSceneUnload` is off. Register owned services from the main thread. The same is available without the fluent API through `IServiceOwnerRegistry.SetServiceOwner`, which `ServiceKitLocator` implements.
 
+### Scoped Locators (Optional)
+
+Most projects need one locator. Reach for a `ScopedServiceKitLocator` when part of the game comes and goes while the rest stays: a hub or session that stays loaded while minigame scenes load and unload, each with services of its own.
+
+A scoped locator holds one scope's services and has a `Parent`, a longer-lived locator such as the session's. Lookups through the scope (`GetService`, `TryGetService`, `IsServiceRegistered`, `IsServiceReady`, `TryResolveService`, `GetServiceAsync`, and so injection) answer from the scope when it holds the type and from the parent otherwise. The parent never sees the scope's services. Registration, readiness, owners and scene clean-up work exactly as with any locator.
+
+**Setting one up in the Inspector**
+1. Create it with `Assets > Create > ServiceKit > Scoped ServiceKitLocator`, one per scope, for example `MinigameLocator`.
+2. Set its `Parent` to the session's locator.
+3. Assign the scoped locator to the `ServiceKitLocator` field of the scope's `ServiceKitBehaviour`s and `ServiceKitConsumer`s. Locator lists show it as `MinigameLocator (scope of SessionLocator)`. The editor never picks a scoped locator by itself when it fills an empty locator field, so this step is always done by hand.
+
+```csharp
+// In the minigame scene: a ServiceKitBehaviour whose ServiceKitLocator field is the scoped locator
+[Service(typeof(IScoreKeeper))]
+public class ScoreKeeper : ServiceKitBehaviour, IScoreKeeper
+{
+    [InjectService] private IPlayerProfiles _profiles; // a session service, found through Parent
+}
+
+// A plain C# service for the minigame: register it in the scope, owned by the minigame's scene
+_minigameLocator.Register(new RoundTimer())
+    .As<IRoundTimer>()
+    .OwnedBy(gameObject.scene)
+    .Ready();
+```
+
+When the minigame scene unloads, its `ServiceKitBehaviour`s and its scene-owned services leave the scope, and the scope is empty and ready for the next load. The session's services are untouched.
+
+**Dependencies point to longer-lived scopes only.** A minigame service may depend on session services; a session service must never depend on a minigame service. The session cannot see them, so such a dependency would wait and then time out, and it would tie the session to something that is about to go. If the session needs to hear from a minigame, have the minigame call a session service.
+
+Details:
+- A service registered in the scope hides a parent service of the same type, inside the scope only.
+- `GetServiceAsync` for a type registered in neither locator waits in both; whichever registers it first answers. Without a cancellable token the usual default timeout applies to the wait as a whole.
+- Scopes can nest: a scope's `Parent` can itself be a scoped locator.
+- A lookup that needs the parent throws `InvalidOperationException` if `Parent` is missing or the chain of parents loops back.
+- Lookups fall back whether the scope is held as `ScopedServiceKitLocator`, `ServiceKitLocator` or `IServiceLocator`.
+- Leaving play mode in the editor clears scoped locator assets like any other locator.
+
 ### Asynchronous Service Resolution
 
 Wait for services that may not be immediately available (or ready):
