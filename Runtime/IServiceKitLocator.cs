@@ -165,6 +165,36 @@ namespace Nonatomic.ServiceKit
 	}
 
 	/// <summary>
+	/// Notifications as services come and go, so long-lived code (a hub) can pick up a scene's services and drop
+	/// its references when they leave with the scene. Optional facet: <see cref="ServiceKitLocator"/> implements it.
+	///
+	/// Rules:
+	/// <list type="bullet">
+	/// <item>Handlers run on the thread that made the change (normally the main thread), after the locator has
+	/// released its lock and after waiters have been released or failed.</item>
+	/// <item>Handlers may call back into the locator, including registering and unregistering. Events caused by
+	/// a handler's own changes are raised before that handler returns.</item>
+	/// <item>A handler that throws is logged; the other handlers still run and the change stands.</item>
+	/// <item>One event per service type: a service registered as two types raises two.</item>
+	/// <item><see cref="ServiceUnregistered"/> is raised for every removal: UnregisterService, a scene unloading, an
+	/// owner going, CleanupDestroyedServices and ClearServices (also when the locator is destroyed). An owned
+	/// service is disposed after its handlers have run.</item>
+	/// <item>Unsubscribe when the subscriber goes, for example in OnDestroy.</item>
+	/// </list>
+	/// </summary>
+	public interface IServiceLifecycleEvents
+	{
+		/// <summary>Raised after a service type is registered. It is not ready yet.</summary>
+		event Action<ServiceInfo> ServiceRegistered;
+
+		/// <summary>Raised after a registered service type becomes ready, so it can be resolved.</summary>
+		event Action<ServiceInfo> ServiceReady;
+
+		/// <summary>Raised after a service type is unregistered, whatever the cause.</summary>
+		event Action<ServiceInfo> ServiceUnregistered;
+	}
+
+	/// <summary>
 	/// The full ServiceKit locator surface, composed from the core locator plus the tag, scene and
 	/// diagnostics facets. Existing code keeps depending on this unchanged; new code (and alternative
 	/// locator implementations) can instead depend on only the facet(s) they need.

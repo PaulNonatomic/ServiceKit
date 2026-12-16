@@ -9,8 +9,10 @@ using UnityEngine.SceneManagement;
 
 #if SERVICEKIT_UNITASK
 using Cysharp.Threading.Tasks;
+using ServiceWaiter = Cysharp.Threading.Tasks.UniTaskCompletionSource<object>;
 #else
 using System.Threading.Tasks;
+using ServiceWaiter = System.Threading.Tasks.TaskCompletionSource<object>;
 #endif
 
 namespace Nonatomic.ServiceKit
@@ -33,8 +35,24 @@ namespace Nonatomic.ServiceKit
 	/// registry and dependency graph.
 	/// </summary>
 	[CreateAssetMenu(fileName = "ServiceKit", menuName = "ServiceKit/ServiceKitLocator")]
-	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry, IServiceOwnerRegistry
+	public class ServiceKitLocator : ScriptableObject, IServiceKitLocator, IServiceInstanceRegistry, IServiceOwnerRegistry, IServiceLifecycleEvents
 	{
+		/// <summary>
+		/// Raised after a service type is registered (not ready yet). See <see cref="IServiceLifecycleEvents"/>
+		/// for the threading and re-entrancy rules.
+		/// </summary>
+		public event Action<ServiceInfo> ServiceRegistered;
+
+		/// <summary>
+		/// Raised after a registered service type becomes ready. See <see cref="IServiceLifecycleEvents"/>.
+		/// </summary>
+		public event Action<ServiceInfo> ServiceReady;
+
+		/// <summary>
+		/// Raised after a service type is unregistered, whatever the cause. See <see cref="IServiceLifecycleEvents"/>.
+		/// </summary>
+		public event Action<ServiceInfo> ServiceUnregistered;
+
 		private const string DontDestroyOnLoadSceneName = "DontDestroyOnLoad";
 
 		private readonly Dictionary<Type, ServiceInfo> _readyServices = new Dictionary<Type, ServiceInfo>();
@@ -43,11 +61,9 @@ namespace Nonatomic.ServiceKit
 		// Owner MonoBehaviours this locator listens to, so the services they own go when they are destroyed.
 		private readonly Dictionary<MonoBehaviour, CancellationTokenRegistration> _ownerSubscriptions = new Dictionary<MonoBehaviour, CancellationTokenRegistration>();
 
-#if SERVICEKIT_UNITASK
-		private readonly Dictionary<Type, UniTaskCompletionSource<object>> _serviceAwaiters = new Dictionary<Type, UniTaskCompletionSource<object>>();
-#else
-		private readonly Dictionary<Type, TaskCompletionSource<object>> _serviceAwaiters = new Dictionary<Type, TaskCompletionSource<object>>();
-#endif
+		// Callers waiting in GetServiceAsync, per type. Each caller has its own waiter, removed when its wait ends
+		// for any reason, so a cancelled or timed-out wait leaves nothing behind.
+		private readonly Dictionary<Type, List<ServiceWaiter>> _serviceAwaiters = new Dictionary<Type, List<ServiceWaiter>>();
 
 		private readonly object _lock = new object();
 		private readonly HashSet<Scene> _trackedScenes = new HashSet<Scene>();
@@ -127,6 +143,10 @@ namespace Nonatomic.ServiceKit
 					" from a destroyed object; it is registered but will not be usable.");
 			}
 
+			ServiceInfo serviceInfo;
+			ServiceInfo replacedServiceInfo = null;
+			var isRefresh = false;
+
 			lock (_lock)
 			{
 				// A type has one provider at a time. Resolve any existing holder before touching state.
@@ -141,11 +161,13 @@ namespace Nonatomic.ServiceKit
 						}
 
 						// Registered but not ready yet: refresh the registration (tags, registeredBy) below.
+						isRefresh = true;
 					}
 					else if (existingService is UnityEngine.Object existingObject && existingObject == null)
 					{
 						// The previous holder was destroyed without unregistering. It can never be used
 						// again, so the new instance replaces it.
+						TryGetServiceInfo(serviceType, out replacedServiceInfo);
 						_readyServices.Remove(serviceType);
 						_registeredServices.Remove(serviceType);
 						_dependencyGraph.InvalidateTarget(serviceType);
@@ -165,7 +187,7 @@ namespace Nonatomic.ServiceKit
 					}
 				}
 
-				var serviceInfo = CreateServiceInfo(service, serviceType, registeredBy, tags);
+				serviceInfo = CreateServiceInfo(service, serviceType, registeredBy, tags);
 
 				// Track circular dependency exemption
 				if (exemptFromCircularDependencyCheck)
@@ -220,6 +242,16 @@ namespace Nonatomic.ServiceKit
 					Debug.Log($"[ServiceKit] Registered {serviceType.Name} (not ready yet) from scene '{serviceInfo.DebugData.SceneName}' by {registeredBy}");
 				}
 #endif
+			}
+
+			if (replacedServiceInfo != null)
+			{
+				RaiseServiceEvent(ServiceUnregistered, replacedServiceInfo);
+			}
+
+			if (!isRefresh)
+			{
+				RaiseServiceEvent(ServiceRegistered, serviceInfo);
 			}
 		}
 
@@ -295,6 +327,7 @@ namespace Nonatomic.ServiceKit
 			}
 
 			CompleteAwaiters(serviceType, registeredInfo.ServiceInfo.Service);
+			RaiseServiceEvent(ServiceReady, registeredInfo.ServiceInfo);
 			return true;
 		}
 
@@ -611,95 +644,30 @@ namespace Nonatomic.ServiceKit
 		}
 
 #if SERVICEKIT_UNITASK
-		private async UniTaskVoid ForwardTaskResult(UniTaskCompletionSource<object> source, UniTaskCompletionSource<object> target)
-		{
-			try
-			{
-				var result = await source.Task;
-				target.TrySetResult(result);
-			}
-			catch (Exception ex)
-			{
-				target.TrySetException(ex);
-			}
-		}
-		
 		public async UniTask<T> GetServiceAsync<T>(CancellationToken cancellationToken = default) where T : class
-		{
-			var service = await GetServiceAsync(typeof(T), cancellationToken);
-			return service as T;
-		}
-
-		public async UniTask<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
-		{
-			UniTaskCompletionSource<object> sharedTcs;
-			UniTaskCompletionSource<object> callerTcs = null;
-
-			lock (_lock)
-			{
-				if (_readyServices.TryGetValue(serviceType, out var serviceInfo))
-				{
-					return serviceInfo.Service;
-				}
-
-				if (!_serviceAwaiters.TryGetValue(serviceType, out sharedTcs))
-				{
-					sharedTcs = new UniTaskCompletionSource<object>();
-					_serviceAwaiters[serviceType] = sharedTcs;
-				}
-
-				// Create caller TCS and set up forwarding INSIDE the lock to prevent
-				// the shared TCS from completing before forwarding is established
-				if (cancellationToken.CanBeCanceled)
-				{
-					callerTcs = new UniTaskCompletionSource<object>();
-					_ = ForwardTaskResult(sharedTcs, callerTcs);
-				}
-			}
-
-			// If we have a cancellation token, use the per-caller TCS
-			if (callerTcs != null)
-			{
-				using (cancellationToken.Register(() => callerTcs.TrySetCanceled()))
-				{
-					try
-					{
-						return await callerTcs.Task;
-					}
-					catch (OperationCanceledException)
-					{
-						// Before propagating cancellation, check if the service became ready during the race
-						// This handles the edge case where cancellation and service ready happen simultaneously
-						lock (_lock)
-						{
-							if (_readyServices.TryGetValue(serviceType, out var readyInfo))
-							{
-								return readyInfo.Service;
-							}
-						}
-						throw;
-					}
-				}
-			}
-			else
-			{
-				// No cancellation token, just wait on the shared TCS
-				return await sharedTcs.Task;
-			}
-		}
 #else
 		public async Task<T> GetServiceAsync<T>(CancellationToken cancellationToken = default) where T : class
+#endif
 		{
 			var service = await GetServiceAsync(typeof(T), cancellationToken);
 			return service as T;
 		}
 
+		/// <summary>
+		/// Waits until <paramref name="serviceType"/> is registered and ready, and returns it. A caller that passes
+		/// a cancellable token decides how long to wait. Without one, the wait gives up with a
+		/// <see cref="TimeoutException"/> after ServiceKitSettings.DefaultTimeout seconds (wall-clock time), so a
+		/// service that never arrives fails loudly instead of hanging the caller. To wait with no time limit, pass
+		/// a token, such as destroyCancellationToken or Application.exitCancellationToken. Fails with
+		/// <see cref="ServiceUnregisteredException"/> if the service is removed while the caller waits.
+		/// </summary>
+#if SERVICEKIT_UNITASK
+		public async UniTask<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
+#else
 		public async Task<object> GetServiceAsync(Type serviceType, CancellationToken cancellationToken = default)
+#endif
 		{
-			TaskCompletionSource<object> sharedTcs;
-			// RunContinuationsAsynchronously so awaiter continuations never execute synchronously
-			// on the thread that completes/cancels the TCS (e.g. while the locator holds _lock).
-			var callerTcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+			ServiceWaiter waiter;
 
 			lock (_lock)
 			{
@@ -708,48 +676,59 @@ namespace Nonatomic.ServiceKit
 					return serviceInfo.Service;
 				}
 
-				if (!_serviceAwaiters.TryGetValue(serviceType, out sharedTcs))
-				{
-					sharedTcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
-					_serviceAwaiters[serviceType] = sharedTcs;
-				}
-
-				// Set up forwarding INSIDE the lock to prevent the shared TCS from
-				// completing (via CompleteAwaiters) before this continuation is registered
-				sharedTcs.Task.ContinueWith(t =>
-				{
-					if (t.IsCompletedSuccessfully)
-						callerTcs.TrySetResult(t.Result);
-					else if (t.IsCanceled)
-						callerTcs.TrySetCanceled();
-					else if (t.IsFaulted)
-						callerTcs.TrySetException(t.Exception.InnerExceptions);
-				}, TaskContinuationOptions.ExecuteSynchronously);
+				waiter = CreateWaiter();
+				AddWaiter(serviceType, waiter);
 			}
 
-			// If the cancellation token is cancelled, cancel only this caller's task
-			using (cancellationToken.Register(() => callerTcs.TrySetCanceled()))
+			var defaultTimeoutSeconds = cancellationToken.CanBeCanceled ? 0f : ServiceKitSettings.Instance.DefaultTimeout;
+			using var defaultTimeout = defaultTimeoutSeconds > 0f
+				? new CancellationTokenSource(TimeSpan.FromSeconds(defaultTimeoutSeconds))
+				: null;
+			var waitToken = defaultTimeout?.Token ?? cancellationToken;
+
+			try
 			{
-				try
+				using (waitToken.Register(() => waiter.TrySetCanceled()))
 				{
-					return await callerTcs.Task;
+					return await waiter.Task;
 				}
-				catch (OperationCanceledException)
-				{
-					// Before propagating cancellation, check if the service became ready during the race
-					// This handles the edge case where cancellation and service ready happen simultaneously
-					lock (_lock)
-					{
-						if (_readyServices.TryGetValue(serviceType, out var readyInfo))
-						{
-							return readyInfo.Service;
-						}
-					}
-					throw;
-				}
+			}
+			catch (OperationCanceledException exception)
+			{
+				// The service may have become ready as the wait was cancelled.
+				if (TryGetReadyService(serviceType, out var readyService)) return readyService;
+				if (defaultTimeout == null || exception is ServiceUnregisteredException) throw;
+
+				throw new TimeoutException(BuildWaitTimeoutMessage(serviceType, defaultTimeoutSeconds));
+			}
+			finally
+			{
+				// Leave nothing behind: a cancelled or timed-out caller's waiter is still listed.
+				RemoveWaiter(serviceType, waiter);
 			}
 		}
-#endif
+
+		private bool TryGetReadyService(Type serviceType, out object service)
+		{
+			lock (_lock)
+			{
+				if (_readyServices.TryGetValue(serviceType, out var serviceInfo))
+				{
+					service = serviceInfo.Service;
+					return true;
+				}
+			}
+
+			service = null;
+			return false;
+		}
+
+		private string BuildWaitTimeoutMessage(Type serviceType, float timeoutSeconds)
+		{
+			var state = IsServiceRegistered(serviceType) ? "is registered but never became ready" : "was never registered";
+			return $"Timed out after {timeoutSeconds:0.##}s waiting for {serviceType.Name}: it {state}. " +
+				"Pass a cancellable token to GetServiceAsync to wait longer, or change DefaultTimeout in ServiceKit Settings.";
+		}
 
 		[System.Obsolete("Use Inject(target) or the InjectAsync(target, token) extension method instead.")]
 		public IServiceInjectionBuilder InjectServicesAsync(object target)
@@ -787,11 +766,8 @@ namespace Nonatomic.ServiceKit
 		{
 			if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
 
-#if SERVICEKIT_UNITASK
-			UniTaskCompletionSource<object> awaiterToCancel = null;
-#else
-			TaskCompletionSource<object> awaiterToCancel = null;
-#endif
+			List<ServiceWaiter> waitersToFail = null;
+			ServiceInfo removedServiceInfo;
 			bool removed;
 
 			lock (_lock)
@@ -802,6 +778,7 @@ namespace Nonatomic.ServiceKit
 					return false;
 				}
 
+				TryGetServiceInfo(serviceType, out removedServiceInfo);
 				removed = _readyServices.Remove(serviceType) || _registeredServices.Remove(serviceType);
 
 				_dependencyGraph.RemoveCircularDependencyExemption(serviceType);
@@ -816,17 +793,19 @@ namespace Nonatomic.ServiceKit
 
 				// Fail waiters only when a registration was removed. Unregistering a type that was never
 				// registered must not fail callers that are waiting for it to arrive.
-				if (removed && _serviceAwaiters.TryGetValue(serviceType, out var tcs))
+				if (removed)
 				{
-					_serviceAwaiters.Remove(serviceType);
-					awaiterToCancel = tcs;
+					waitersToFail = TakeWaiters(serviceType);
 				}
 			}
 
-			// Fault outside the lock so awaiter continuations never run while _lock is held.
+			if (!removed) return false;
+
+			// Fail outside the lock so waiter continuations never run while _lock is held.
 			// A typed exception lets injection distinguish "service unregistered" from a timeout.
-			awaiterToCancel?.TrySetException(new ServiceUnregisteredException(serviceType));
-			return removed;
+			FailWaiters(serviceType, waitersToFail);
+			RaiseServiceEvent(ServiceUnregistered, removedServiceInfo);
+			return true;
 		}
 
 		public string GetServiceStatus<T>() where T : class
@@ -1003,22 +982,18 @@ namespace Nonatomic.ServiceKit
 
 		/// <summary>
 		/// Removes every registration that matches <paramref name="shouldRemove"/> (run under the lock), fails its
-		/// waiters with <see cref="ServiceUnregisteredException"/>, and disposes the owned services it removed that
-		/// provide no other type. Used when scenes unload, owners are destroyed and destroyed services are
-		/// cleaned up.
+		/// waiters with <see cref="ServiceUnregisteredException"/>, raises <see cref="ServiceUnregistered"/>, and
+		/// then disposes the owned services it removed that provide no other type. Used when scenes unload, owners
+		/// are destroyed and destroyed services are cleaned up.
 		/// </summary>
 		private void RemoveServices(Func<ServiceInfo, bool> shouldRemove)
 		{
-#if SERVICEKIT_UNITASK
-			var awaitersToFault = new List<(Type type, UniTaskCompletionSource<object> tcs)>();
-#else
-			var awaitersToFault = new List<(Type type, TaskCompletionSource<object> tcs)>();
-#endif
+			var waitersToFail = new List<(Type type, List<ServiceWaiter> waiters)>();
+			var removedServices = new List<ServiceInfo>();
 			var servicesToDispose = new List<IDisposable>();
 
 			lock (_lock)
 			{
-				var removedServices = new List<ServiceInfo>();
 
 				foreach (var kvp in _readyServices)
 				{
@@ -1043,22 +1018,24 @@ namespace Nonatomic.ServiceKit
 					_registeredServices.Remove(serviceType);
 					_dependencyGraph.InvalidateTarget(serviceType);
 
-					// Fault any pending awaiter so a consumer waiting on a removed service doesn't hang until
+					// Fail any pending waiter so a consumer waiting on a removed service doesn't hang until
 					// its timeout.
-					if (_serviceAwaiters.TryGetValue(serviceType, out var tcs))
-					{
-						_serviceAwaiters.Remove(serviceType);
-						awaitersToFault.Add((serviceType, tcs));
-					}
+					waitersToFail.Add((serviceType, TakeWaiters(serviceType)));
 				}
 
 				CollectOwnedServicesToDispose(removedServices, servicesToDispose);
 			}
 
-			// Fault and dispose outside the lock, so neither awaiter continuations nor Dispose run while _lock is held.
-			foreach (var (type, tcs) in awaitersToFault)
+			// Fail, notify and dispose outside the lock, so neither waiter continuations, handlers nor Dispose run
+			// while _lock is held. Handlers run before Dispose, so they can still read the service.
+			foreach (var (type, waiters) in waitersToFail)
 			{
-				tcs.TrySetException(new ServiceUnregisteredException(type));
+				FailWaiters(type, waiters);
+			}
+
+			foreach (var serviceInfo in removedServices)
+			{
+				RaiseServiceEvent(ServiceUnregistered, serviceInfo);
 			}
 
 			DisposeServices(servicesToDispose);
@@ -1172,21 +1149,21 @@ namespace Nonatomic.ServiceKit
 
 		public void ClearServices()
 		{
-#if SERVICEKIT_UNITASK
-			var awaitersToCancel = new List<(Type type, UniTaskCompletionSource<object> tcs)>();
-#else
-			var awaitersToCancel = new List<(Type type, TaskCompletionSource<object> tcs)>();
-#endif
+			var waitersToFail = new List<(Type type, List<ServiceWaiter> waiters)>();
+			var removedServices = new List<ServiceInfo>();
 			CancellationTokenRegistration[] ownerSubscriptions;
 
 			lock (_lock)
 			{
-				// Collect pending awaiters; they are faulted after releasing the lock.
+				// Collect pending waiters; they are failed after releasing the lock.
 				foreach (var kvp in _serviceAwaiters)
 				{
-					awaitersToCancel.Add((kvp.Key, kvp.Value));
+					waitersToFail.Add((kvp.Key, kvp.Value));
 				}
 				_serviceAwaiters.Clear();
+
+				removedServices.AddRange(_readyServices.Values);
+				removedServices.AddRange(_registeredServices.Values.Select(registeredInfo => registeredInfo.ServiceInfo));
 
 				_readyServices.Clear();
 				_registeredServices.Clear();
@@ -1204,17 +1181,22 @@ namespace Nonatomic.ServiceKit
 				subscription.Dispose();
 			}
 
-			// Fault outside the lock so awaiter continuations never run while _lock is held.
-			foreach (var (type, tcs) in awaitersToCancel)
+			// Fail outside the lock so waiter continuations never run while _lock is held.
+			foreach (var (type, waiters) in waitersToFail)
 			{
 				try
 				{
-					tcs.TrySetException(new ServiceUnregisteredException(type));
+					FailWaiters(type, waiters);
 				}
 				catch
 				{
 					// Ignore any exceptions during cleanup
 				}
+			}
+
+			foreach (var serviceInfo in removedServices)
+			{
+				RaiseServiceEvent(ServiceUnregistered, serviceInfo);
 			}
 		}
 
@@ -1355,20 +1337,110 @@ namespace Nonatomic.ServiceKit
 
 		private void CompleteAwaiters(Type type, object service)
 		{
-#if SERVICEKIT_UNITASK
-			UniTaskCompletionSource<object> tcs;
-#else
-			TaskCompletionSource<object> tcs;
-#endif
+			List<ServiceWaiter> waiters;
 			lock (_lock)
 			{
-				if (_serviceAwaiters.TryGetValue(type, out tcs))
+				waiters = TakeWaiters(type);
+			}
+
+			if (waiters == null) return;
+
+			foreach (var waiter in waiters)
+			{
+				waiter.TrySetResult(service);
+			}
+		}
+
+		// Caller must hold _lock.
+		private void AddWaiter(Type serviceType, ServiceWaiter waiter)
+		{
+			if (!_serviceAwaiters.TryGetValue(serviceType, out var waiters))
+			{
+				waiters = new List<ServiceWaiter>();
+				_serviceAwaiters[serviceType] = waiters;
+			}
+
+			waiters.Add(waiter);
+		}
+
+		// Caller must hold _lock. Removes and returns every waiter for the type, or null if there are none.
+		private List<ServiceWaiter> TakeWaiters(Type serviceType)
+		{
+			if (!_serviceAwaiters.TryGetValue(serviceType, out var waiters)) return null;
+
+			_serviceAwaiters.Remove(serviceType);
+			return waiters;
+		}
+
+		private void RemoveWaiter(Type serviceType, ServiceWaiter waiter)
+		{
+			lock (_lock)
+			{
+				if (!_serviceAwaiters.TryGetValue(serviceType, out var waiters)) return;
+
+				waiters.Remove(waiter);
+				if (waiters.Count == 0)
 				{
-					_serviceAwaiters.Remove(type);
+					_serviceAwaiters.Remove(serviceType);
 				}
 			}
-			tcs?.TrySetResult(service);
 		}
+
+		// Call outside the lock, so waiter continuations never run while it is held.
+		private static void FailWaiters(Type serviceType, List<ServiceWaiter> waiters)
+		{
+			if (waiters == null) return;
+
+			foreach (var waiter in waiters)
+			{
+				waiter.TrySetException(new ServiceUnregisteredException(serviceType));
+			}
+		}
+
+		private static ServiceWaiter CreateWaiter()
+		{
+#if SERVICEKIT_UNITASK
+			return new ServiceWaiter();
+#else
+			// RunContinuationsAsynchronously so a waiter's continuation never runs on the thread that completes it,
+			// for example in the middle of a scene unload.
+			return new ServiceWaiter(TaskCreationOptions.RunContinuationsAsynchronously);
+#endif
+		}
+
+		/// <summary>
+		/// Diagnostics: how many GetServiceAsync callers are waiting for <paramref name="serviceType"/>.
+		/// </summary>
+		internal int CountWaiters(Type serviceType)
+		{
+			lock (_lock)
+			{
+				return _serviceAwaiters.TryGetValue(serviceType, out var waiters) ? waiters.Count : 0;
+			}
+		}
+
+		/// <summary>
+		/// Runs every handler of <paramref name="serviceEvent"/> on the calling thread. Callers invoke it outside
+		/// the lock. A handler that throws is logged and the rest still run, so one bad subscriber cannot break a
+		/// registration or a scene unload.
+		/// </summary>
+		private static void RaiseServiceEvent(Action<ServiceInfo> serviceEvent, ServiceInfo serviceInfo)
+		{
+			if (serviceEvent == null) return;
+
+			foreach (var handler in serviceEvent.GetInvocationList())
+			{
+				try
+				{
+					((Action<ServiceInfo>)handler).Invoke(serviceInfo);
+				}
+				catch (Exception exception)
+				{
+					Debug.LogException(exception);
+				}
+			}
+		}
+
 
 		private void OnSceneUnloaded(Scene scene)
 		{
