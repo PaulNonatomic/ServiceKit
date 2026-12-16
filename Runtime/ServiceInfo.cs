@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Nonatomic.ServiceKit
 {
@@ -22,17 +24,39 @@ namespace Nonatomic.ServiceKit
 		public List<ServiceTag> Tags { get; set; } = new ();
 
 		/// <summary>
-		/// Handle of the scene the service's MonoBehaviour belongs to, or -1 for non-MonoBehaviour
-		/// services. Available in all build targets (not just the editor) so scene-based cleanup
-		/// works in player builds.
+		/// Handle of the scene the service belongs to: its owner's scene if it has an owner, otherwise the
+		/// scene of its MonoBehaviour, or -1 for a plain C# service without an owner. Recorded at registration
+		/// and refreshed from the live objects whenever the locator reads scene data (scene unload,
+		/// GetServicesInScene, GetDontDestroyOnLoadServices), so a service that moves scene after registering
+		/// is tracked. Available in all build targets (not just the editor) so scene-based cleanup works in
+		/// player builds.
 		/// </summary>
 		public int SceneHandle { get; set; } = -1;
 
 		/// <summary>
-		/// Whether the service's MonoBehaviour lives in the DontDestroyOnLoad scene.
-		/// Available in all build targets so scene-based cleanup can skip persistent services.
+		/// Whether the service (or its owner) lives in the DontDestroyOnLoad scene. Refreshed like
+		/// <see cref="SceneHandle"/>. Available in all build targets so scene-based cleanup can skip
+		/// persistent services.
 		/// </summary>
 		public bool IsDontDestroyOnLoad { get; set; }
+
+		/// <summary>
+		/// The scene that owns this registration, or null. When it unloads, the registration is removed and
+		/// the service is disposed if it is <see cref="IDisposable"/> and provides no other type.
+		/// </summary>
+		public Scene? OwnerScene { get; internal set; }
+
+		/// <summary>
+		/// The MonoBehaviour that owns this registration, or null. When it is destroyed, the registration is
+		/// removed and the service is disposed if it is <see cref="IDisposable"/> and provides no other type.
+		/// </summary>
+		public MonoBehaviour OwnerBehaviour { get; internal set; }
+
+		/// <summary>
+		/// True if the registration has an owner. A plain C# service without one stays registered until it is
+		/// unregistered; scene unloads never remove it.
+		/// </summary>
+		public bool HasOwner => OwnerScene.HasValue || !ReferenceEquals(OwnerBehaviour, null);
 
 #if UNITY_EDITOR
 		/// <summary>
