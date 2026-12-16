@@ -168,7 +168,10 @@ namespace Nonatomic.ServiceKit
 					}
 				}
 
-				using (timeoutReg)
+				// timeoutReg is disposed once, in the finally block below. Disposing it here as well returned
+				// it to the shared pool before the catch blocks ran the error handler; a handler that started
+				// another injection could then be handed the same registration, and the second Dispose would
+				// remove that injection's timeout.
 				using (var linked = CancellationTokenSource.CreateLinkedTokenSource(
 					_cancellationToken,
 					resolutionCts.Token,
@@ -216,8 +219,7 @@ namespace Nonatomic.ServiceKit
 			}
 			finally
 			{
-				_dependencyGraph?.SetResolving(_targetServiceType, false);
-				_dependencyGraph?.UnregisterResolving(_targetServiceType);
+				_dependencyGraph?.UnregisterResolving(_targetServiceType, resolutionCts);
 				resolutionCts.Dispose();
 				timeoutCts?.Dispose();
 				timeoutReg?.Dispose();
@@ -251,7 +253,6 @@ namespace Nonatomic.ServiceKit
 		private void RegisterDependenciesForCircularDetection(IReadOnlyList<FieldInfo> fieldsToInject)
 		{
 			_dependencyGraph?.UpdateForTarget(_targetServiceType, fieldsToInject);
-			_dependencyGraph?.SetResolving(_targetServiceType, true);
 		}
 
 		// Synchronous resolution for the all-ready fast path. Returns true only if EVERY field's service

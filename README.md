@@ -249,6 +249,21 @@ public class PlayerUI : MonoBehaviour
 }
 ```
 
+Or derive from `ServiceKitConsumer`, which does the injection in `Awake` and then calls `InitializeService`. It never registers itself, so it suits objects with many live instances, such as one per player:
+
+```csharp
+public class PlayerUI : ServiceKitConsumer
+{
+    [InjectService] private IPlayerService _playerService;
+
+    protected override void InitializeService()
+    {
+        // Called after all dependencies are injected
+        _playerService.LoadPlayer();
+    }
+}
+```
+
 ### 5. Create MonoBehaviour Services with ServiceKitBehaviour
 
 For services that need to be MonoBehaviours, use the `ServiceKitBehaviour` base class with the `[Service]` attribute:
@@ -497,6 +512,25 @@ public class GameSettings : ServiceKitBehaviour
 }
 ```
 
+### Using `ServiceKitConsumer` for Objects That Only Use Services
+
+A service type has one provider at a time, so a second live instance of a `ServiceKitBehaviour` is rejected: it logs an error and is neither injected nor initialised. For an object that uses services but doesn't provide one, and may have several live instances (a per-player prefab, a pooled enemy), derive from `ServiceKitConsumer` instead.
+
+`ServiceKitConsumer` runs the same sequence as `ServiceKitBehaviour` without the registration: in `Awake` it injects every `[InjectService]` field (default timeout, cancelled on destroy, failures reported through `HandleDependencyInjectionFailure`), then calls `InitializeServiceAsync()` and `InitializeService()`. It has the same `ServiceKitLocator` field, `UseLocator()` and `ResolveLocator()`. `ServiceKitBehaviour` derives from it, so moving a class between the two only means changing its base class.
+
+```csharp
+public class PlayerAvatar : ServiceKitConsumer
+{
+    [InjectService] private IScoreService _scoreService;
+
+    protected override void InitializeService()
+    {
+        // Every instance gets here, one per player
+        _scoreService.AddPlayer(this);
+    }
+}
+```
+
 ### Fluent Registration API
 
 For non-MonoBehaviour services, use the fluent registration API for clean, chainable configuration:
@@ -536,6 +570,12 @@ public class GameBootstrap : MonoBehaviour
         _serviceKit.Register(new NetworkService())
             .As<INetworkService>()
             .Register();  // Not ready yet - call ReadyService<INetworkService>() later
+
+        // Tie the service to this scene: unregistered (and disposed) when the scene unloads
+        _serviceKit.Register(new RoundTimer())
+            .As<IRoundTimer>()
+            .OwnedBy(gameObject.scene)
+            .Ready();
     }
 }
 ```
@@ -546,8 +586,46 @@ public class GameBootstrap : MonoBehaviour
 | `.As<T>()` | Register the service under interface type T (can chain multiple) |
 | `.WithTags(...)` | Add string or ServiceTag tags for filtering |
 | `.WithCircularExemption()` | Exempt from circular dependency detection |
+| `.OwnedBy(scene)` / `.OwnedBy(monoBehaviour)` | Unregister (and dispose) the service when the scene unloads or the MonoBehaviour is destroyed |
 | `.Register()` | Complete registration (not ready, not injectable yet) |
 | `.Ready()` | Complete registration and mark as ready (injectable) |
+
+### Services That Belong to a Scene
+
+A `MonoBehaviour` service goes with its GameObject: when its scene unloads it is unregistered. ServiceKit checks where the object is at that moment, so a service that moves itself to `DontDestroyOnLoad` (or another scene) after registering stays.
+
+A plain C# service has no GameObject, so by default it stays registered until it is unregistered. That suits session-wide services. For a plain C# service that belongs to one scene, such as a minigame's, give it an owner:
+
+```csharp
+public class MinigameInstaller : MonoBehaviour
+{
+    [SerializeField] private ServiceKitLocator _serviceKit;
+
+    private void Awake()
+    {
+        // Goes when this minigame's scene unloads
+        _serviceKit.Register(new ScoreKeeper())
+            .As<IScoreKeeper>()
+            .OwnedBy(gameObject.scene)
+            .Ready();
+
+        // Goes when this component is destroyed
+        _serviceKit.Register(new RoundTimer())
+            .As<IRoundTimer>()
+            .OwnedBy(this)
+            .Ready();
+    }
+}
+```
+
+When the owner goes, ServiceKit:
+- unregisters the service under every type it was registered as with that owner,
+- fails anything still waiting for it with `ServiceUnregisteredException`,
+- calls `Dispose()` if the service is `IDisposable` and provides no other type.
+
+Services owned by a MonoBehaviour go the moment it is destroyed, as long as it has run `Awake`. Unity gives no destroy signal for a MonoBehaviour whose `Awake` never ran (one that was never active, or any in edit mode), so its services go at the next scene unload or `CleanupDestroyedServices()`.
+
+ServiceKit only disposes services whose owner went. A service you unregister yourself, or one registered without an owner, is yours to dispose. Owned services go with their owner even when `AutoCleanupOnSceneUnload` is off. Register owned services from the main thread. The same is available without the fluent API through `IServiceOwnerRegistry.SetServiceOwner`, which `ServiceKitLocator` implements.
 
 ### Asynchronous Service Resolution
 
@@ -809,6 +887,8 @@ IServiceRegistrationBuilder As(Type serviceType);           // Register as runti
 IServiceRegistrationBuilder WithTags(params string[] tags); // Add tags
 IServiceRegistrationBuilder WithTags(params ServiceTag[] tags);
 IServiceRegistrationBuilder WithCircularExemption();        // Exempt from circular dependency check
+IServiceRegistrationBuilder OwnedBy(Scene scene);           // Unregister and dispose when the scene unloads
+IServiceRegistrationBuilder OwnedBy(MonoBehaviour owner);   // Unregister and dispose when the owner is destroyed
 void Register();  // Complete registration (not ready yet)
 void Ready();     // Complete registration and mark as ready
 ```
@@ -845,7 +925,7 @@ serviceKit.WithService<IAudioService>(audio => audio.Play(clip));
 // ...or return a value, with a fallback when the service is absent
 var volume = serviceKit.WithService<IAudioService, float>(audio => audio.Volume, 1f);
 
-// Register from a factory, or from an async source (Task<T> / UniTask<T>)
+// Register and ready a service from a factory, or from an async source (Task<T> / UniTask<T>)
 serviceKit.RegisterServiceFactory<IPlayerService>(() => new PlayerService());
 await serviceKit.RegisterServiceAsync(LoadPlayerServiceAsync());
 ```
@@ -861,7 +941,13 @@ await serviceKit.RegisterServiceAsync(LoadPlayerServiceAsync());
 | `IServiceSceneManager` | Scene-scoped enumeration and cleanup |
 | `IServiceDiagnostics` | Inspection, status, circular-dependency state |
 
-`IServiceKitLocator` inherits all four, so existing code is unaffected. To point a `ServiceKitBehaviour` at your own locator, override `ResolveLocator()`:
+`IServiceKitLocator` inherits all four, so existing code is unaffected.
+
+`ServiceKitLocator` also implements `IServiceInstanceRegistry` (`IsRegisteredInstance`, `ReadyServiceInstance`, `UnregisterServiceInstance`), which act only on behalf of the exact instance that registered a type. `ServiceKitBehaviour` uses it when the locator provides it, so destroying an old provider can never remove the newer provider that replaced it. A custom locator doesn't have to implement it; `ServiceKitBehaviour` falls back to the type-only calls.
+
+It also implements `IServiceOwnerRegistry` (`SetServiceOwner`), which ties a registration to a scene or a MonoBehaviour; the fluent `OwnedBy` calls use it. A custom locator without it can't take `OwnedBy` registrations: they throw `NotSupportedException` before anything registers.
+
+To point a `ServiceKitBehaviour` at your own locator, override `ResolveLocator()`:
 
 ```csharp
 protected override IServiceKitLocator ResolveLocator() => MyCustomLocator.Instance;
@@ -874,7 +960,7 @@ Create a settings asset via `Assets > Create > ServiceKit > Settings` (loaded fr
 | Setting | Default | Effect |
 |---------|---------|--------|
 | `DefaultTimeout` | `30` | Seconds `WithTimeout()` waits before failing |
-| `AutoCleanupOnSceneUnload` | `true` | Unregister scene `MonoBehaviour` services when their scene unloads |
+| `AutoCleanupOnSceneUnload` | `true` | Unregister scene `MonoBehaviour` services when their scene unloads. Services registered with an owner (`OwnedBy`) go with their owner either way |
 | `WarnOnDestroyedRegistration` | `true` | Log a warning when a destroyed object is registered |
 | `DebugLogging` | `false` | Verbose registration/ready logging (editor) |
 | `DefaultServiceKitLocator` | — | Locator used for auto-assignment; takes highest priority |
@@ -907,7 +993,10 @@ This is gated behind the `SERVICEKIT_ADDRESSABLES` define (set automatically whe
 
 * **Register early** in the application lifecycle. `ServiceKitBehaviour` automates this in `Awake`.
 * **Initialize wisely**. Place dependency-related logic in `InitializeService` or `InitializeServiceAsync` when using `ServiceKitBehaviour`.
-* **Global services** should be registered in persistent scenes or DontDestroyOnLoad objects.
+* **Global services** should be registered in persistent scenes or DontDestroyOnLoad objects. Calling `DontDestroyOnLoad` in `InitializeService` is fine: scene cleanup checks where the service is when its first scene unloads.
+* **One provider per type.** Registering a type that a different live instance already holds throws `ServiceAlreadyRegisteredException` (a `ServiceKitBehaviour` logs the error and stays unregistered instead). Unregister the old provider first, for example by fully unloading a scene before loading another copy of it. Registering the same instance again is a no-op, and a destroyed holder is replaced automatically.
+* **Give scene-specific plain C# services an owner.** Scene cleanup removes a plain C# service only if it was registered with `OwnedBy(scene)` or `OwnedBy(monoBehaviour)`; without an owner it stays for the session. See [Services That Belong to a Scene](#services-that-belong-to-a-scene).
+* **One `ServiceKitBehaviour` per service type.** For objects with several live instances that only use services, derive from `ServiceKitConsumer`.
 
 ### Dependency Management
 

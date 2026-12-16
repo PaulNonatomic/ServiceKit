@@ -324,8 +324,12 @@ namespace Nonatomic.ServiceKit
 		private void OnDestroy()
 		{
 			if (!IsThisInstanceActive()) return;
-			
-			MarkAsShuttingDown();
+
+			// Quitting already latched the shutdown flags in OnApplicationQuit. Any other destruction
+			// (e.g. game code destroying DontDestroyOnLoad objects on a return to title) must not latch
+			// them: nothing resets them in a player, so Instance would return null for the rest of the
+			// session and every later injection would silently run without a timeout. Clearing the
+			// reference lets the next injection create a fresh manager.
 			CancelAllPendingTimeouts();
 			ClearInstanceReference();
 		}

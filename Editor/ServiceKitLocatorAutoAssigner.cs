@@ -5,6 +5,7 @@ using Nonatomic.ServiceKit.Editor.Utils;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Nonatomic.ServiceKit.Editor
 {
@@ -33,8 +34,17 @@ namespace Nonatomic.ServiceKit.Editor
 				return;
 			}
 
-			var prefabCount = AssetDatabase.FindAssets("t:Prefab").Length;
-			var sceneCount = AssetDatabase.FindAssets("t:Scene").Length;
+			if (EditorApplication.isPlayingOrWillChangePlaymode)
+			{
+				EditorUtility.DisplayDialog("Auto-Assign ServiceKit Locators", "Exit Play Mode before auto-assigning locators.", "OK");
+				return;
+			}
+
+			// Only the project's own assets: package prefabs and scenes are never modified.
+			var prefabGuids = AssetDatabase.FindAssets("t:Prefab", new[] { "Assets" });
+			var sceneGuids = AssetDatabase.FindAssets("t:Scene", new[] { "Assets" });
+			var prefabCount = prefabGuids.Length;
+			var sceneCount = sceneGuids.Length;
 			var totalAssets = prefabCount + sceneCount;
 
 			var proceed = EditorUtility.DisplayDialog(
@@ -55,9 +65,6 @@ namespace Nonatomic.ServiceKit.Editor
 
 			var processedCount = 0;
 
-			// Find all prefabs and scene files
-			var prefabGuids = AssetDatabase.FindAssets("t:Prefab");
-			var sceneGuids = AssetDatabase.FindAssets("t:Scene");
 			var allGuids = prefabGuids.Concat(sceneGuids).ToArray();
 
 			EditorUtility.DisplayProgressBar("ServiceKit Auto-Assignment", "Processing assets...", 0f);
@@ -89,24 +96,67 @@ namespace Nonatomic.ServiceKit.Editor
 		}
 
 		/// <summary>
-		/// Called after assets are imported - auto-assign ServiceKitLocators in new/modified assets
+		/// Called after assets are imported. Queues the project's own imported or moved prefabs for
+		/// auto-assignment once the import has finished.
+		///
+		/// Scenes are deliberately never processed here. Opening scenes from inside an import callback is
+		/// unsafe: on a fresh Library every scene in the project and in every package is imported, and
+		/// opening each of them mid-import crashed the editor. Scenes that are open are already handled by
+		/// <see cref="ServiceKitAutoProcessor"/>; closed scenes can be processed from the
+		/// Tools/ServiceKit/Auto-Assign ServiceKit Locators menu item.
 		/// </summary>
 		static void OnPostprocessAllAssets(string[] importedAssets, string[] deletedAssets, string[] movedAssets, string[] movedFromAssetPaths)
 		{
+			foreach (var assetPath in importedAssets.Concat(movedAssets))
+			{
+				if (IsProjectAsset(assetPath) && assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+				{
+					_pendingPrefabPaths.Add(assetPath);
+				}
+			}
+
+			SchedulePendingPrefabPass();
+		}
+
+		private static readonly HashSet<string> _pendingPrefabPaths = new HashSet<string>();
+		private static bool _prefabPassScheduled;
+
+		private static void SchedulePendingPrefabPass()
+		{
+			if (_pendingPrefabPaths.Count == 0 || _prefabPassScheduled) return;
+
+			_prefabPassScheduled = true;
+			EditorApplication.delayCall += ProcessPendingPrefabs;
+		}
+
+		/// <summary>
+		/// Runs outside the import callback, so editing and saving prefab assets cannot re-enter the import.
+		/// </summary>
+		private static void ProcessPendingPrefabs()
+		{
+			_prefabPassScheduled = false;
+
+			// Still importing or compiling: try again on a later editor tick.
+			if (EditorApplication.isUpdating || EditorApplication.isCompiling)
+			{
+				SchedulePendingPrefabPass();
+				return;
+			}
+
+			var paths = _pendingPrefabPaths.ToArray();
+			_pendingPrefabPaths.Clear();
+
+			if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+
 			var defaultLocator = GetDefaultServiceKitLocator();
 			if (defaultLocator == null) return;
 
 			var processedAny = false;
-
-			// Process imported and moved assets
-			foreach (var assetPath in importedAssets.Concat(movedAssets))
+			foreach (var assetPath in paths)
 			{
-				if (assetPath.EndsWith(".prefab") || assetPath.EndsWith(".unity"))
+				if (ProcessPrefab(assetPath, defaultLocator))
 				{
-					if (ProcessAsset(assetPath, defaultLocator))
-					{
-						processedAny = true;
-					}
+					processedAny = true;
 				}
 			}
 
@@ -114,6 +164,16 @@ namespace Nonatomic.ServiceKit.Editor
 			{
 				AssetDatabase.SaveAssets();
 			}
+		}
+
+		/// <summary>
+		/// True for assets under the project's Assets folder. Package contents (Packages/...) are never
+		/// modified: they are read-only when installed from a registry or git, and belong to someone else
+		/// when embedded.
+		/// </summary>
+		private static bool IsProjectAsset(string assetPath)
+		{
+			return !string.IsNullOrEmpty(assetPath) && assetPath.StartsWith("Assets/", StringComparison.Ordinal);
 		}
 
 		/// <summary>
@@ -167,19 +227,54 @@ namespace Nonatomic.ServiceKit.Editor
 		}
 
 		/// <summary>
-		/// Process a scene for ServiceKitLocator references
+		/// Process a scene for ServiceKitLocator references. Only called from the manual menu item,
+		/// never during an import.
 		/// </summary>
 		private static bool ProcessScene(string scenePath, ServiceKitLocator defaultLocator)
 		{
-			var currentScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+			var existing = SceneManager.GetSceneByPath(scenePath);
+
+			// Already open: edit in place and leave saving to the user, so their unrelated unsaved changes
+			// in that scene are neither written nor discarded.
+			if (existing.IsValid() && existing.isLoaded)
+			{
+				var changedOpenScene = ProcessSceneObjects(existing, defaultLocator);
+				if (changedOpenScene)
+				{
+					EditorSceneManager.MarkSceneDirty(existing);
+				}
+
+				return changedOpenScene;
+			}
+
+			// In the hierarchy but unloaded: put it back that way afterwards rather than removing it.
+			var wasInHierarchy = existing.IsValid();
 			var sceneToProcess = EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Additive);
-			
 			if (!sceneToProcess.IsValid()) return false;
 
-			var modified = false;
-			var rootObjects = sceneToProcess.GetRootGameObjects();
+			try
+			{
+				var modified = ProcessSceneObjects(sceneToProcess, defaultLocator);
+				if (modified)
+				{
+					EditorSceneManager.MarkSceneDirty(sceneToProcess);
+					EditorSceneManager.SaveScene(sceneToProcess);
+				}
 
-			foreach (var rootObject in rootObjects)
+				return modified;
+			}
+			finally
+			{
+				// This code opened the scene, so it is the one to close it.
+				EditorSceneManager.CloseScene(sceneToProcess, !wasInHierarchy);
+			}
+		}
+
+		private static bool ProcessSceneObjects(Scene scene, ServiceKitLocator defaultLocator)
+		{
+			var modified = false;
+
+			foreach (var rootObject in scene.GetRootGameObjects())
 			{
 				var components = rootObject.GetComponentsInChildren<MonoBehaviour>(true);
 
@@ -194,18 +289,6 @@ namespace Nonatomic.ServiceKit.Editor
 						modified = true;
 					}
 				}
-			}
-
-			if (modified)
-			{
-				EditorSceneManager.MarkSceneDirty(sceneToProcess);
-				EditorSceneManager.SaveScene(sceneToProcess);
-			}
-
-			// Close the scene if it wasn't the original active scene
-			if (sceneToProcess != currentScene)
-			{
-				EditorSceneManager.CloseScene(sceneToProcess, true);
 			}
 
 			return modified;

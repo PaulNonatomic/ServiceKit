@@ -3,17 +3,13 @@ using System.Reflection;
 using System.Threading;
 using UnityEngine;
 
-#if SERVICEKIT_UNITASK
-using Cysharp.Threading.Tasks;
-#else
-using System.Threading.Tasks;
-#endif
-
 namespace Nonatomic.ServiceKit
 {
 	/// <summary>
 	/// Base class for services that can be registered with ServiceKit.
 	/// Use the [Service] attribute to specify what types this service registers as.
+	/// A type has one provider at a time. For an object that only uses services and has several live
+	/// instances (for example one per player), derive from <see cref="ServiceKitConsumer"/> instead.
 	///
 	/// Examples:
 	/// [Service(typeof(IMyService))]                  // Single interface
@@ -21,56 +17,15 @@ namespace Nonatomic.ServiceKit
 	/// [Service]                                       // Concrete type (no attribute needed)
 	/// public class MyService : ServiceKitBehaviour { }
 	/// </summary>
-	public abstract class ServiceKitBehaviour : MonoBehaviour
+	public abstract class ServiceKitBehaviour : ServiceKitConsumer
 	{
-		[SerializeField] public ServiceKitLocator ServiceKitLocator;
-
-		private IServiceLocator _locatorOverride;
 		private Type[] _cachedServiceTypes;
 		private bool _isCircularDependencyExempt;
 		private int _registrationGuard;
-
-		/// <summary>
-		/// Returns the active service locator. Uses the override if set, otherwise falls back to the serialized field.
-		/// </summary>
-		protected IServiceLocator Locator => ResolveLocator();
-
-		/// <summary>
-		/// Resolves the active service locator. Override this to supply a locator from a custom source
-		/// (e.g. a global registry, a parent component, or an addressable) instead of the serialized
-		/// field - the serialized field cannot be typed as the interface, so this is the extension point
-		/// for alternative locators. It returns the core <see cref="IServiceLocator"/>, so a custom
-		/// implementation only needs that facet, not the full <see cref="IServiceKitLocator"/>. Defaults
-		/// to the UseLocator() override if set, otherwise the serialized ServiceKitLocator field.
-		/// </summary>
-		protected virtual IServiceLocator ResolveLocator() => _locatorOverride ?? ServiceKitLocator;
-
-		/// <summary>
-		/// Sets an override for the ServiceKitLocator. Useful for unit testing with mocks.
-		/// If Awake() already ran but registration was skipped due to missing locator,
-		/// this method will trigger registration automatically.
-		/// </summary>
-		/// <param name="locator">The IServiceLocator to use (can be a mock or a custom implementation)</param>
-		public void UseLocator(IServiceLocator locator)
-		{
-			_locatorOverride = locator;
-
-			// If Awake already ran but registration was skipped due to missing locator,
-			// perform registration now
-			if (!IsServiceRegistered && Locator != null)
-			{
-				RegisterServiceWithLocator();
-			}
-		}
+		private bool _registrationRejected;
 
 		protected bool IsServiceRegistered { get; private set; }
 		protected bool IsServiceReady { get; private set; }
-
-		/// <summary>
-		/// Cached destroy cancellation token to avoid MissingReferenceException.
-		/// Use this for any async operations that should be cancelled when the GameObject is destroyed.
-		/// </summary>
-		protected CancellationToken CachedDestroyToken { get; private set; }
 
 		/// <summary>
 		/// The types this service is registered as.
@@ -99,68 +54,37 @@ namespace Nonatomic.ServiceKit
 			}
 		}
 
-		protected virtual async void Awake()
+		private protected override void OnLocatorOverridden()
 		{
-			if (IsObjectDestroyed()) return;
+			// If Awake already ran but registration was skipped due to a missing locator, register now.
+			if (!IsServiceRegistered && Locator != null)
+			{
+				RegisterServiceWithLocator();
+			}
+		}
 
-			CacheDestroyToken();
-
-			// Optional async step: a subclass can source its locator asynchronously here (e.g. load it via
-			// Addressables) before registration. The default no-op completes synchronously, so behaviours
-			// that don't override it still register within this same Awake call.
-			await PrepareLocatorAsync();
-			if (IsObjectDestroyed()) return;
-
+		private protected override bool BeforeInjection()
+		{
 			RegisterServiceWithLocator();
 
-			await PerformServiceInitializationSequence();
+			// Another live instance already provides this service (an error has been logged). Don't
+			// inject or initialise a duplicate that the locator will never hand out.
+			return !_registrationRejected;
 		}
 
-		/// <summary>
-		/// Optional asynchronous step run during Awake, before the service registers. Override it to source
-		/// the locator from an async origin (e.g. load a <see cref="ServiceKitLocator"/> via Addressables)
-		/// and have <see cref="ResolveLocator"/> return it. The default returns immediately, so behaviours
-		/// that don't override it register synchronously within Awake exactly as before.
-		/// </summary>
-#if SERVICEKIT_UNITASK
-		protected virtual UniTask PrepareLocatorAsync() => UniTask.CompletedTask;
-#else
-		protected virtual Task PrepareLocatorAsync() => Task.CompletedTask;
-#endif
-
-		private bool IsObjectDestroyed()
+		private protected override void OnInitializationCompleted()
 		{
-			return !this || !gameObject;
-		}
-
-		private void CacheDestroyToken()
-		{
-			CachedDestroyToken = destroyCancellationToken;
-		}
-
-#if SERVICEKIT_UNITASK
-		private async UniTask PerformServiceInitializationSequence()
-#else
-		private async Task PerformServiceInitializationSequence()
-#endif
-		{
-			try
-			{
-				await InjectDependenciesAsync();
-			}
-			catch (Exception)
-			{
-				// Dependency injection failed. HandleDependencyInjectionFailure has already
-				// been invoked via the injection builder's error handler. Stop here so the
-				// failure does not surface as an unhandled async-void exception and the
-				// service is not marked ready with unsatisfied dependencies.
-				return;
-			}
-
-			await InitializeServiceAsync();
-
-			InitializeService();
 			MarkServiceAsReady();
+		}
+
+		private protected override void OnInitializationFailed()
+		{
+			// Withdraw the registration: this service will never become ready, and leaving it registered
+			// would make every dependent wait out its full timeout and then report its own timeout, hiding
+			// this root cause. Unregistering faults their waits at once.
+			if (IsObjectDestroyed()) return;
+
+			UnregisterServiceFromLocator();
 		}
 
 		protected virtual void OnDestroy()
@@ -195,16 +119,42 @@ namespace Nonatomic.ServiceKit
 
 		private void RegisterInstanceWithLocator()
 		{
-			foreach (var serviceType in ServiceTypes)
+			_registrationRejected = false;
+			var locator = Locator;
+			var registeredCount = 0;
+
+			try
 			{
-				if (_isCircularDependencyExempt)
+				foreach (var serviceType in ServiceTypes)
 				{
-					Locator.RegisterServiceWithCircularExemption(serviceType, this);
+					if (_isCircularDependencyExempt)
+					{
+						locator.RegisterServiceWithCircularExemption(serviceType, this);
+					}
+					else
+					{
+						locator.RegisterService(serviceType, this);
+					}
+
+					registeredCount++;
 				}
-				else
+			}
+			catch (ServiceAlreadyRegisteredException exception)
+			{
+				// Another live instance provides one of this service's types. Roll back the types this
+				// instance did register, so it doesn't half-provide the service, and stay unregistered.
+				var serviceTypes = ServiceTypes;
+				for (var i = 0; i < registeredCount; i++)
 				{
-					Locator.RegisterService(serviceType, this);
+					RemoveTypeFromLocator(locator, serviceTypes[i]);
 				}
+
+				_registrationRejected = true;
+				Interlocked.Exchange(ref _registrationGuard, 0);
+
+				Debug.LogError($"[ServiceKit] {GetType().Name} on '{name}' was not registered. {exception.Message} " +
+					$"An object with several live instances that only uses services should derive from {nameof(ServiceKitConsumer)}.", this);
+				return;
 			}
 
 			MarkAsRegistered();
@@ -233,9 +183,20 @@ namespace Nonatomic.ServiceKit
 
 		private void NotifyLocatorServiceIsReady()
 		{
+			var locator = Locator;
+			var instanceRegistry = locator as IServiceInstanceRegistry;
+
 			foreach (var serviceType in ServiceTypes)
 			{
-				Locator.ReadyService(serviceType);
+				if (instanceRegistry != null)
+				{
+					// Only ready the registration this instance owns.
+					instanceRegistry.ReadyServiceInstance(serviceType, this);
+				}
+				else
+				{
+					locator.ReadyService(serviceType);
+				}
 			}
 
 			MarkAsReady();
@@ -256,6 +217,10 @@ namespace Nonatomic.ServiceKit
 		protected virtual void UnregisterServiceFromLocator()
 		{
 			if (IsServiceLocatorMissing()) return;
+
+			// A rejected duplicate never held a registration; removing by type here could remove the
+			// live provider on a locator without instance checks.
+			if (_registrationRejected) return;
 
 			ResetServiceRegistrationState();
 			RemoveFromServiceLocator();
@@ -284,109 +249,25 @@ namespace Nonatomic.ServiceKit
 
 		private void RemoveFromServiceLocator()
 		{
+			var locator = Locator;
 			foreach (var serviceType in ServiceTypes)
 			{
-				Locator.UnregisterService(serviceType);
+				RemoveTypeFromLocator(locator, serviceType);
 			}
 		}
 
-#if SERVICEKIT_UNITASK
-		protected virtual async UniTask InjectDependenciesAsync()
-#else
-		protected virtual async Task InjectDependenciesAsync()
-#endif
+		private void RemoveTypeFromLocator(IServiceLocator locator, Type serviceType)
 		{
-			if (IsServiceLocatorMissing()) return;
-
-			LogWaitingForDependenciesIfDebugEnabled();
-			await PerformDependencyInjection();
-			LogDependenciesInjectedIfDebugEnabled();
-		}
-
-		private void LogWaitingForDependenciesIfDebugEnabled()
-		{
-			if (!IsDebugLoggingEnabled()) return;
-
-			Debug.Log($"[{GetType().Name}] Waiting for dependencies...");
-		}
-
-#if SERVICEKIT_UNITASK
-		private async UniTask PerformDependencyInjection()
-#else
-		private async Task PerformDependencyInjection()
-#endif
-		{
-			await Locator.Inject(this)
-				.WithCancellation(CachedDestroyToken)
-				.WithTimeout()
-				.WithErrorHandling(HandleDependencyInjectionFailure)
-				.ExecuteAsync();
-		}
-
-
-		private void LogDependenciesInjectedIfDebugEnabled()
-		{
-			if (!IsDebugLoggingEnabled()) return;
-
-			Debug.Log($"[{GetType().Name}] Dependencies injected!");
-		}
-
-		private bool IsDebugLoggingEnabled()
-		{
-			return ServiceKitSettings.Instance.DebugLogging;
-		}
-
-		/// <summary>
-		/// Override this to perform initialization after dependencies are injected
-		/// but before the service becomes ready
-		/// </summary>
-#if SERVICEKIT_UNITASK
-		protected virtual async UniTask InitializeServiceAsync()
-		{
-			await UniTask.CompletedTask;
-		}
-#else
-		protected virtual async Task InitializeServiceAsync()
-		{
-			await Task.CompletedTask;
-		}
-#endif
-
-		/// <summary>
-		/// Override this to perform initialization after dependencies are injected
-		/// but before the service becomes ready
-		/// </summary>
-		protected virtual void InitializeService()
-		{
-		}
-
-		/// <summary>
-		/// Called when service injection fails
-		/// </summary>
-		protected virtual void HandleDependencyInjectionFailure(Exception exception)
-		{
-			ServiceInjectionLog.Report(exception, this);
-		}
-
-		private bool IsServiceLocatorMissing()
-		{
-			if (HasServiceLocatorAssigned()) return false;
-
-			// Don't log error during destruction - destruction order is non-deterministic
-			if (!Application.isPlaying || IsObjectDestroyed()) return true;
-
-			LogMissingServiceLocatorWarning();
-			return true;
-		}
-
-		private bool HasServiceLocatorAssigned()
-		{
-			return Locator != null;
-		}
-
-		private void LogMissingServiceLocatorWarning()
-		{
-			Debug.LogWarning($"{GetType().Name} requires a reference to a ServiceKitLocator.", this);
+			if (locator is IServiceInstanceRegistry instanceRegistry)
+			{
+				// Only remove the registration this instance owns, so destroying an old provider (for
+				// example during a scene reload) can't remove the newer provider that replaced it.
+				instanceRegistry.UnregisterServiceInstance(serviceType, this);
+			}
+			else
+			{
+				locator.UnregisterService(serviceType);
+			}
 		}
 
 		private void LogAndThrowError(string errorMessage)

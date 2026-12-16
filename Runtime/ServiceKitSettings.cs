@@ -17,7 +17,7 @@ namespace Nonatomic.ServiceKit
 		private static ServiceKitSettings _instance;
 		
 		[SerializeField]
-		[Tooltip("Automatically unregister MonoBehaviour services when their scene is unloaded")]
+		[Tooltip("Automatically unregister MonoBehaviour services when their scene is unloaded. Services registered with an owner (OwnedBy) always go with their owner.")]
 		private bool _autoCleanupOnSceneUnload = true;
 
 		[SerializeField]

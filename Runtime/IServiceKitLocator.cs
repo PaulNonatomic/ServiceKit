@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using UnityEngine;
 using UnityEngine.SceneManagement;
 
 #if SERVICEKIT_UNITASK
@@ -116,6 +117,51 @@ namespace Nonatomic.ServiceKit
 		string GetServiceStatus<T>() where T : class;
 		string GetServiceStatus(Type serviceType);
 		IReadOnlyList<ServiceInfo> GetAllServices();
+	}
+
+	/// <summary>
+	/// Instance-aware registration: ready, unregister or query a service type only on behalf of the exact
+	/// instance that registered it. Lets a provider tear itself down without removing a newer provider of
+	/// the same type (for example when a scene is reloaded). Optional facet: <see cref="ServiceKitLocator"/>
+	/// implements it, and <see cref="ServiceKitBehaviour"/> uses it when the locator provides it, falling
+	/// back to the type-only calls otherwise.
+	/// </summary>
+	public interface IServiceInstanceRegistry
+	{
+		/// <summary>True if <paramref name="instance"/> holds the registration for <paramref name="serviceType"/>, ready or not.</summary>
+		bool IsRegisteredInstance(Type serviceType, object instance);
+
+		/// <summary>Readies <paramref name="serviceType"/> if <paramref name="instance"/> holds its registration. Returns false and changes nothing otherwise.</summary>
+		bool ReadyServiceInstance(Type serviceType, object instance);
+
+		/// <summary>Unregisters <paramref name="serviceType"/> if <paramref name="instance"/> holds its registration. Returns true if it was removed.</summary>
+		bool UnregisterServiceInstance(Type serviceType, object instance);
+	}
+
+	/// <summary>
+	/// Owned registrations: ties an instance's registration of a type to an owner, a scene or a MonoBehaviour.
+	/// When the owner goes (the scene unloads, or the MonoBehaviour is destroyed) the registration is removed,
+	/// its waiters fail with <see cref="ServiceUnregisteredException"/>, and the service is disposed if it is
+	/// <see cref="IDisposable"/> and provides no other type. Use it for plain C# services that belong to one
+	/// scene, such as a minigame's; a plain C# service without an owner stays registered until it is
+	/// unregistered. Optional facet: <see cref="ServiceKitLocator"/> implements it, and the fluent
+	/// <c>OwnedBy</c> calls use it. Call from the main thread.
+	/// </summary>
+	public interface IServiceOwnerRegistry
+	{
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>, replacing any previous owner. Returns false and changes nothing if
+		/// <paramref name="instance"/> does not hold that registration.
+		/// </summary>
+		bool SetServiceOwner(Type serviceType, object instance, Scene owner);
+
+		/// <summary>
+		/// Makes <paramref name="owner"/> the owner of <paramref name="instance"/>'s registration of
+		/// <paramref name="serviceType"/>, replacing any previous owner. Returns false and changes nothing if
+		/// <paramref name="instance"/> does not hold that registration.
+		/// </summary>
+		bool SetServiceOwner(Type serviceType, object instance, MonoBehaviour owner);
 	}
 
 	/// <summary>
