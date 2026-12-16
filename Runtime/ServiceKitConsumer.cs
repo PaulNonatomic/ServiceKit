@@ -39,8 +39,9 @@ namespace Nonatomic.ServiceKit
 
 		/// <summary>
 		/// Sets an override for the ServiceKitLocator. Useful for unit testing with mocks. Call it before
-		/// <c>Awake</c> runs (for example on an inactive GameObject) so injection uses it. A
-		/// <see cref="ServiceKitBehaviour"/> whose <c>Awake</c> already ran without a locator registers now.
+		/// <c>Awake</c> runs (for example on an inactive GameObject), or straight after <c>AddComponent</c>: a
+		/// locator supplied in the same frame is still used for registration, injection and initialisation. With
+		/// no locator by then, <c>Awake</c> logs an error and the object is not set up.
 		/// </summary>
 		/// <param name="locator">The IServiceLocator to use (can be a mock or a custom implementation)</param>
 		public void UseLocator(IServiceLocator locator)
@@ -71,6 +72,7 @@ namespace Nonatomic.ServiceKit
 			await PrepareLocatorAsync();
 			if (IsObjectDestroyed()) return;
 
+			if (!await HasLocatorOrReportMissing()) return;
 			if (!BeforeInjection()) return;
 
 			await PerformInitializationSequence();
@@ -159,15 +161,12 @@ namespace Nonatomic.ServiceKit
 			return !this || !gameObject;
 		}
 
+		/// <summary>
+		/// True when there is no locator. Silent: Awake reports a missing locator once, as an error.
+		/// </summary>
 		private protected bool IsServiceLocatorMissing()
 		{
-			if (Locator != null) return false;
-
-			// Don't log during destruction - destruction order is non-deterministic
-			if (!Application.isPlaying || IsObjectDestroyed()) return true;
-
-			Debug.LogWarning($"{GetType().Name} requires a reference to a ServiceKitLocator.", this);
-			return true;
+			return Locator == null;
 		}
 
 		private protected static bool IsDebugLoggingEnabled()
@@ -178,6 +177,38 @@ namespace Nonatomic.ServiceKit
 		private void CacheDestroyToken()
 		{
 			CachedDestroyToken = destroyCancellationToken;
+		}
+
+		// AddComponent runs Awake before the caller can assign a locator, so a locator assigned straight afterwards
+		// (the field, or UseLocator) still counts. Without one by then, this object can never be injected or
+		// registered: report it as an error, rather than leave its dependents to wait out their timeout.
+#if SERVICEKIT_UNITASK
+		private async UniTask<bool> HasLocatorOrReportMissing()
+#else
+		private async Task<bool> HasLocatorOrReportMissing()
+#endif
+		{
+			if (Locator != null) return true;
+
+#if SERVICEKIT_UNITASK
+			await UniTask.Yield();
+#else
+			await Task.Yield();
+#endif
+			if (IsObjectDestroyed()) return false;
+			if (Locator != null) return true;
+
+			ReportMissingLocator();
+			return false;
+		}
+
+		private void ReportMissingLocator()
+		{
+			if (!Application.isPlaying) return;
+
+			Debug.LogError($"[ServiceKit] {GetType().Name} on '{name}' has no ServiceKitLocator, so it was not " +
+				"registered, injected or initialised, and anything waiting for it will time out. Assign its " +
+				"ServiceKitLocator field, or call UseLocator() straight after AddComponent.", this);
 		}
 
 #if SERVICEKIT_UNITASK
