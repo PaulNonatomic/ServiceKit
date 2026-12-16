@@ -64,6 +64,7 @@ namespace Nonatomic.ServiceKit.Editor
 			}
 
 			var processedCount = 0;
+			var changedPrefabPaths = new List<string>();
 
 			var allGuids = prefabGuids.Concat(sceneGuids).ToArray();
 
@@ -80,9 +81,12 @@ namespace Nonatomic.ServiceKit.Editor
 						$"Processing {System.IO.Path.GetFileName(assetPath)}...", 
 						(float)i / allGuids.Length);
 
-					if (ProcessAsset(assetPath, defaultLocator))
+					if (!ProcessAsset(assetPath, defaultLocator)) continue;
+
+					processedCount++;
+					if (IsPrefab(assetPath))
 					{
-						processedCount++;
+						changedPrefabPaths.Add(assetPath);
 					}
 				}
 			}
@@ -91,7 +95,9 @@ namespace Nonatomic.ServiceKit.Editor
 				EditorUtility.ClearProgressBar();
 			}
 
-			AssetDatabase.SaveAssets();
+			// Scenes this pass opened are saved as it closes them, and open scenes are left for the user to save.
+			// Save the prefabs it changed, and nothing else.
+			ServiceKitLocatorFields.SaveAssets(changedPrefabPaths);
 			Debug.Log($"[ServiceKit] Auto-assigned ServiceKitLocator to {processedCount} assets.");
 		}
 
@@ -109,7 +115,7 @@ namespace Nonatomic.ServiceKit.Editor
 		{
 			foreach (var assetPath in importedAssets.Concat(movedAssets))
 			{
-				if (IsProjectAsset(assetPath) && assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+				if (IsProjectAsset(assetPath) && IsPrefab(assetPath))
 				{
 					_pendingPrefabPaths.Add(assetPath);
 				}
@@ -132,7 +138,7 @@ namespace Nonatomic.ServiceKit.Editor
 		/// <summary>
 		/// Runs outside the import callback, so editing and saving prefab assets cannot re-enter the import.
 		/// </summary>
-		private static void ProcessPendingPrefabs()
+		internal static void ProcessPendingPrefabs()
 		{
 			_prefabPassScheduled = false;
 
@@ -151,19 +157,10 @@ namespace Nonatomic.ServiceKit.Editor
 			var defaultLocator = GetDefaultServiceKitLocator();
 			if (defaultLocator == null) return;
 
-			var processedAny = false;
-			foreach (var assetPath in paths)
-			{
-				if (ProcessPrefab(assetPath, defaultLocator))
-				{
-					processedAny = true;
-				}
-			}
+			var changedPrefabPaths = paths.Where(assetPath => ProcessPrefab(assetPath, defaultLocator)).ToList();
 
-			if (processedAny)
-			{
-				AssetDatabase.SaveAssets();
-			}
+			// Save the prefabs this pass changed, and nothing else: other unsaved work in the project stays unsaved.
+			ServiceKitLocatorFields.SaveAssets(changedPrefabPaths);
 		}
 
 		/// <summary>
@@ -176,6 +173,11 @@ namespace Nonatomic.ServiceKit.Editor
 			return !string.IsNullOrEmpty(assetPath) && assetPath.StartsWith("Assets/", StringComparison.Ordinal);
 		}
 
+		private static bool IsPrefab(string assetPath)
+		{
+			return assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
+		}
+
 		/// <summary>
 		/// Process a single asset (prefab or scene) for ServiceKitLocator auto-assignment
 		/// </summary>
@@ -183,7 +185,7 @@ namespace Nonatomic.ServiceKit.Editor
 		{
 			var modified = false;
 
-			if (assetPath.EndsWith(".prefab"))
+			if (IsPrefab(assetPath))
 			{
 				modified = ProcessPrefab(assetPath, defaultLocator);
 			}
@@ -210,10 +212,8 @@ namespace Nonatomic.ServiceKit.Editor
 			{
 				if (component == null) continue;
 
-				var serializedObject = new SerializedObject(component);
-				if (ProcessSerializedObject(serializedObject, defaultLocator))
+				if (ServiceKitLocatorFields.AssignEmptyFields(component, defaultLocator))
 				{
-					serializedObject.ApplyModifiedProperties();
 					modified = true;
 				}
 			}
@@ -282,64 +282,14 @@ namespace Nonatomic.ServiceKit.Editor
 				{
 					if (component == null) continue;
 
-					var serializedObject = new SerializedObject(component);
-					if (ProcessSerializedObject(serializedObject, defaultLocator))
+					if (ServiceKitLocatorFields.AssignEmptyFields(component, defaultLocator))
 					{
-						serializedObject.ApplyModifiedProperties();
 						modified = true;
 					}
 				}
 			}
 
 			return modified;
-		}
-
-		/// <summary>
-		/// Process a SerializedObject for ServiceKitLocator field assignment
-		/// </summary>
-		private static bool ProcessSerializedObject(SerializedObject serializedObject, ServiceKitLocator defaultLocator)
-		{
-			var modified = false;
-			var property = serializedObject.GetIterator();
-			
-			// Iterate through all properties
-			if (property.NextVisible(true))
-			{
-				do
-				{
-					if (property.propertyType == SerializedPropertyType.ObjectReference &&
-						property.objectReferenceValue == null)
-					{
-						// Check if this field expects a ServiceKitLocator
-						var fieldType = GetPropertyFieldType(property);
-						if (fieldType == typeof(ServiceKitLocator))
-						{
-							property.objectReferenceValue = defaultLocator;
-							modified = true;
-						}
-					}
-				}
-				while (property.NextVisible(false));
-			}
-
-			return modified;
-		}
-
-		/// <summary>
-		/// Get the field type of a SerializedProperty using reflection
-		/// </summary>
-		private static System.Type GetPropertyFieldType(SerializedProperty property)
-		{
-			var targetObject = property.serializedObject.targetObject;
-			var targetType = targetObject.GetType();
-			
-			// Navigate to the field through the property path
-			var fieldInfo = targetType.GetField(property.name, 
-				System.Reflection.BindingFlags.Instance | 
-				System.Reflection.BindingFlags.Public | 
-				System.Reflection.BindingFlags.NonPublic);
-			
-			return fieldInfo?.FieldType;
 		}
 
 		/// <summary>
@@ -461,7 +411,7 @@ namespace Nonatomic.ServiceKit.Editor
 						var runtimeSettings = settings;
 						EditorUtility.CopySerialized(runtimeSettings, newSettings);
 						EditorUtility.SetDirty(newSettings);
-						AssetDatabase.SaveAssets();
+						AssetDatabase.SaveAssetIfDirty(newSettings);
 						
 						// Refresh the singleton to use the new asset
 						ServiceKitSettings.RefreshInstance();
